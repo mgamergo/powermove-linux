@@ -159,7 +159,15 @@ function WholeCard({ card, send }: { card: ChangeCard; send: Send }) {
     <div
       role="group"
       label={`${counted(card.rows.length)}, one undo step, ${card.label}`}
-      style={{ ...column, gap: t("space.xs") }}
+      style={{
+        ...column,
+        gap: t("space.sm"),
+        background: t("colors.floating"),
+        borderRadius: t("metrics.panel_radius"),
+        borderWidth: t("metrics.border"),
+        borderColor: t("colors.hairline"),
+        padding: t("metrics.inset"),
+      }}
     >
       {!card.review && (
         <button
@@ -169,7 +177,15 @@ function WholeCard({ card, send }: { card: ChangeCard; send: Send }) {
           tabIndex={0}
           onClick={() => setOpen(!open)}
           metadata={{ hoverGroup: true, hoverStyle: { background: t("colors.hover") } }}
-          style={{ ...row, ...target, ...control, gap: t("metrics.gap") }}
+          style={{
+            ...row,
+            ...target,
+            ...control,
+            height: t("metrics.row"),
+            paddingLeft: t("space.xs"),
+            paddingRight: t("space.sm"),
+            gap: t("metrics.gap"),
+          }}
         >
           <div
             metadata={{ symbol: "chevron.right", disclose: expanded }}
@@ -225,7 +241,15 @@ function CardLine({ card, send }: { card: ChangeCard; send: Send }) {
       style={{
         ...row,
         gap: t("metrics.text_padding"),
-        height: t("metrics.hit"),
+        minHeight: t("metrics.row"),
+        paddingLeft: t("metrics.inset"),
+        paddingRight: t("space.sm"),
+        paddingTop: t("space.xs"),
+        paddingBottom: t("space.xs"),
+        background: t("colors.floating"),
+        borderRadius: t("metrics.control_radius"),
+        borderWidth: t("metrics.border"),
+        borderColor: t("colors.hairline"),
       }}
     >
       <text style={{ ...(undone ? muted : ink), ...shrink, fontWeight: t("typography.medium_weight") }}>

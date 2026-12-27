@@ -847,7 +847,7 @@ impl Controller {
                 self.agent_platform(runtime.clone(), operation, &request.input, cx)
             }
             "agentMenu" => {
-                self.compile_agent_menu(runtime, request, cx);
+                self.open_agent_menu(runtime, request, cx);
                 return true;
             }
             "contextMenu" | "effectMenu" | "fontMenu" | "project.menu" | "partMenu" => {

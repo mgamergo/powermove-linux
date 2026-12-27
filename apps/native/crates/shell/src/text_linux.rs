@@ -88,6 +88,7 @@ pub struct TextField {
     number_reader: Option<NumberReader>,
     build: Option<crate::native_control::BuildSnapshot>,
     focus_pending: Option<FocusRequest>,
+    focused: bool,
     escape_cancels: bool,
     paste_handler: Option<PasteHandler>,
     composer_epoch: Option<u64>,
@@ -132,6 +133,7 @@ impl TextField {
             let mut outgoing = event.clone();
             match event {
                 TextEvent::Changed(text) => {
+                    this.focused = true;
                     this.editing = text.clone();
                     if this.kind == TextKind::Composer {
                         this.value = text.clone();
@@ -152,6 +154,7 @@ impl TextField {
                     this.editing = text.clone();
                 }
                 TextEvent::Cancelled | TextEvent::Blurred => {
+                    this.focused = false;
                     this.editing = this.value.clone();
                 }
                 _ => {}
@@ -168,6 +171,7 @@ impl TextField {
             number_reader: None,
             build: None,
             focus_pending: None,
+            focused: false,
             escape_cancels: false,
             paste_handler: None,
             composer_epoch: None,
@@ -286,7 +290,7 @@ impl TextField {
     }
 
     pub fn is_editing(&self) -> bool {
-        self.focus_pending.is_some() || self.editing != self.value
+        self.focus_pending.is_some() || self.focused || self.editing != self.value
     }
 
     pub fn editing_text(&self) -> String {
@@ -303,7 +307,11 @@ impl TextField {
     }
 
     pub fn has_keyboard(&self) -> bool {
-        self.focus_pending.is_none() && self.is_editing()
+        self.focus_pending.is_none() && (self.focused || self.editing != self.value)
+    }
+
+    pub fn is_focused_in(&self, window: &Window, cx: &App) -> bool {
+        self.inner.read(cx).is_editing_in(window)
     }
 
     pub fn begin_editing_at_end(&mut self, cx: &mut Context<Self>) {
@@ -318,6 +326,7 @@ impl TextField {
 
     pub fn blur(&mut self, cx: &mut Context<Self>) {
         self.focus_pending = None;
+        self.focused = false;
         // Render sees focus loss and commits. There is no window handle here,
         // so clearing the request is the portable part the adapter can own.
         cx.notify();
@@ -433,29 +442,28 @@ impl Render for TextField {
         let (filters, alpha) = crate::native_control::reveal_paint(self.build);
         let tokens = self.inner.read(cx).tokens.clone();
         let editing = self.inner.read(cx).is_editing_in(window);
+        self.focused = editing;
         let multiline = matches!(self.kind, TextKind::Multiline | TextKind::Composer);
         let has_prefix = self.prefix.is_some();
         let numeric = self.kind.number();
         let ink = self.ink.unwrap_or(tokens.colors.text);
 
         if multiline {
-            let pad = self.padding.unwrap_or_else(|| {
-                if self.kind == TextKind::Composer {
-                    Edges {
-                        top: px(tokens.metrics.text_padding),
-                        right: px(tokens.metrics.text_padding),
-                        bottom: px(tokens.space.xs),
-                        left: px(tokens.metrics.text_padding),
-                    }
-                } else {
-                    Edges {
-                        top: px(tokens.space.xs),
-                        right: px(tokens.metrics.gap),
-                        bottom: px(tokens.space.xs),
-                        left: px(tokens.metrics.gap),
-                    }
+            let pad = if self.kind == TextKind::Composer {
+                Edges {
+                    top: px(tokens.space.lg),
+                    right: px(tokens.space.lg),
+                    bottom: px(tokens.space.xs),
+                    left: px(tokens.space.lg),
                 }
-            });
+            } else {
+                self.padding.unwrap_or_else(|| Edges {
+                    top: px(tokens.space.xs),
+                    right: px(tokens.metrics.gap),
+                    bottom: px(tokens.space.xs),
+                    left: px(tokens.metrics.gap),
+                })
+            };
             return div()
                 .relative()
                 .w_full()

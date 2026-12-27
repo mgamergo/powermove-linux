@@ -259,6 +259,55 @@ pub fn glyph(name: &str) -> Option<Glyph> {
         // Onboarding's community links, monochrome.
         "brand.discord" => g(pierre!("BrandDiscord")),
         "brand.github" => g(pierre!("BrandGithub")),
+        // Linux fallbacks for SF Symbols used across the Agent panel.
+        #[cfg(target_os = "linux")]
+        "checkmark" => g(r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M3 8.5L6.5 12L13 4.5" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg>"#),
+        #[cfg(target_os = "linux")]
+        "chevron.up.chevron.down" => g(r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M4.5 6L8 2.5L11.5 6M4.5 10L8 13.5L11.5 10" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>"#),
+        #[cfg(target_os = "linux")]
+        "checkmark.square.fill" => g(r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none"><path fill-rule="evenodd" clip-rule="evenodd" d="M5 2h6a3 3 0 0 1 3 3v6a3 3 0 0 1-3 3H5a3 3 0 0 1-3-3V5a3 3 0 0 1 3-3Zm6.8 4.4a.8.8 0 0 0-1.15-1.1L7.1 9.05 5.45 7.4a.8.8 0 0 0-1.13 1.13l2.25 2.25a.8.8 0 0 0 1.15-.02l4.08-4.36Z" fill="currentColor"/></svg>"##),
+        #[cfg(target_os = "linux")]
+        "largecircle.fill.circle" => g(r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="5.5" stroke="currentColor" stroke-width="1.5"/><circle cx="8" cy="8" r="2.75" fill="currentColor"/></svg>"#),
+        #[cfg(target_os = "linux")]
+        "wrench.and.screwdriver" => g(r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M10.5 3.5a3 3 0 0 0-3.7 3.7L3.2 10.8a1.2 1.2 0 1 0 1.7 1.7l3.6-3.6a3 3 0 0 0 3.7-3.7l-1.5 1.5-1.7-1.7 1.5-1.5Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/></svg>"#),
+        #[cfg(target_os = "linux")]
+        "terminal" => g(r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none"><rect x="2" y="3" width="12" height="10" rx="2" stroke="currentColor" stroke-width="1.4"/><path d="M5 6.5L7 8L5 9.5M8.5 9.5H11" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>"#),
+        #[cfg(target_os = "linux")]
+        "clock" => g(r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="5.75" stroke="currentColor" stroke-width="1.4"/><path d="M8 4.8V8L10.4 9.6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>"#),
+        #[cfg(target_os = "linux")]
+        "circle.dotted" => g(r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="5.5" stroke="currentColor" stroke-width="1.5" stroke-dasharray="2 2.4" stroke-linecap="round"/></svg>"#),
+        #[cfg(target_os = "linux")]
+        "exclamationmark.triangle" => g(pierre!("CiWarningFill")),
+        #[cfg(target_os = "linux")]
+        "exclamationmark.circle" => g(pierre!("InfoFill")),
+        #[cfg(target_os = "linux")]
+        "doc.on.doc" => g(pierre!("Copy")),
+        #[cfg(target_os = "linux")]
+        "doc.richtext" => g(pierre!("FileText")),
+        #[cfg(target_os = "linux")]
+        "stop.fill" => g(drawn!("stop")),
+        #[cfg(target_os = "linux")]
+        "arrow.clockwise.circle" => g(pierre!("Reload")),
+        #[cfg(target_os = "linux")]
+        "arrow.turn.down.right" => g(pierre!("Arrow")),
+        #[cfg(target_os = "linux")]
+        "text.append" => g(pierre!("ListUnordered")),
+        #[cfg(target_os = "linux")]
+        "quote.opening" => g(pierre!("CommentFill")),
+        #[cfg(target_os = "linux")]
+        "bubble.left.and.bubble.right" => g(pierre!("CommentFill")),
+        #[cfg(target_os = "linux")]
+        "sidebar.left" => g(pierre!("Layers")),
+        #[cfg(target_os = "linux")]
+        "rectangle.dashed" => g(drawn!("dashed")),
+        #[cfg(target_os = "linux")]
+        "chart.bar.doc.horizontal" => g(pierre!("FileText")),
+        #[cfg(target_os = "linux")]
+        "tablecells" => g(drawn!("grid")),
+        #[cfg(target_os = "linux")]
+        "display" => g(pierre!("Laptop")),
+        #[cfg(target_os = "linux")]
+        "pin" => g(pierre!("TagFill")),
         _ => return None,
     })
 }

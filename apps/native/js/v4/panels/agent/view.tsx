@@ -138,8 +138,9 @@ const citationChip: Style = {
   borderWidth: t("metrics.border"),
   borderColor: t("colors.hairline"),
   borderRadius: t("metrics.inner_radius"),
-  paddingLeft: t("metrics.gap"),
-  paddingRight: t("metrics.gap"),
+  minHeight: t("metrics.hit"),
+  paddingLeft: t("space.sm"),
+  paddingRight: t("space.xs"),
   whiteSpace: "nowrap",
   textOverflow: "middle",
   ...shrink,
@@ -380,7 +381,9 @@ const cardControl: Style = { borderRadius: t("radius.xs") };
 const card: Style = {
   ...column,
   gap: t("metrics.text_padding"),
-  background: t("colors.panel_secondary"),
+  background: t("colors.floating"),
+  borderWidth: t("metrics.border"),
+  borderColor: t("colors.hairline"),
   borderRadius: t("metrics.panel_radius"),
   padding: t("metrics.inset"),
 };
@@ -522,11 +525,12 @@ function CitationChips({ s, send }: { key?: string; s: Snapshot; send: Send }) {
           title={q.comment || q.text}
           style={{ ...column, ...citationChip, color: t("colors.accent_text") }}
         >
-          <div style={row}>
+          <div style={{ ...row, gap: t("space.xs"), minHeight: t("metrics.hit") }}>
             <UI.ToolbarItem
               label={`Quoted: ${q.text}`}
               title={q.comment || q.text}
               metadata={{ symbol: "quote.opening" }}
+              style={{ ...row, ...shrink, gap: t("space.xs"), height: t("metrics.hit") }}
               onClick={() => {
                 // The source prose owns native selection and scroll-to-visible.
                 context?.reveal(q);
@@ -538,6 +542,7 @@ function CitationChips({ s, send }: { key?: string; s: Snapshot; send: Send }) {
             <UI.ToolbarItem
               label="Edit comment"
               metadata={{ symbol: "pencil" }}
+              style={{ ...row, justifyContent: "center", width: t("metrics.hit"), height: t("metrics.hit"), flexShrink: 0 }}
               onClick={() => {
                 setComment(q.comment);
                 setEditing(i);
@@ -547,7 +552,14 @@ function CitationChips({ s, send }: { key?: string; s: Snapshot; send: Send }) {
               label="Remove quote"
               onFocus={() => setHovered(i)}
               onBlur={() => setHovered(null)}
-              style={{ opacity: hovered === i ? 1 : 0 }}
+              style={{
+                ...row,
+                justifyContent: "center",
+                width: t("metrics.hit"),
+                height: t("metrics.hit"),
+                flexShrink: 0,
+                opacity: hovered === i ? 1 : 0.72,
+              }}
               metadata={{ symbol: "xmark" }}
               onClick={() =>
                 send({
@@ -738,14 +750,20 @@ function ProseBlock({
           />
         </div>
       );
-    case "code":
+    case "code": {
+      const send = useContext(ProseSendContext);
       return (
         <div
           style={{
+            ...column,
             ...shrink,
-            background: t("colors.fill"),
-            borderRadius: t("radius.xs"),
-            padding: t("metrics.text_padding"),
+            position: "relative",
+            background: t("colors.panel_secondary"),
+            borderWidth: t("metrics.border"),
+            borderColor: t("colors.hairline"),
+            borderRadius: t("radius.md"),
+            padding: t("metrics.inset"),
+            paddingRight: t("space.section"),
           }}
         >
           <text
@@ -754,13 +772,25 @@ function ProseBlock({
             style={{
               fontSize: t("typography.minimum"),
               color: t("colors.text"),
-              lineHeight: t("typography.dense_leading"),
+              lineHeight: t("typography.reading_leading"),
             }}
           >
             {breakable(b.text)}
           </text>
+          {send && (
+            <div
+              style={{
+                position: "absolute",
+                top: t("space.xs"),
+                right: t("space.xs"),
+              }}
+            >
+              <CopyButton text={b.text} label="Copy code" send={send} />
+            </div>
+          )}
         </div>
       );
+    }
     case "image": {
       const send = useContext(ProseSendContext);
       const basename =
@@ -1070,13 +1100,16 @@ function Trigger({
       label={label}
       aria-haspopup="menu"
       disabled={disabled}
+      metadata={{ menuAnchor: true, hoverGroup: true, hoverStyle: { background: t("colors.hover") } }}
       onClick={(event) => {
         if (!disabled) open(Number(event.currentTarget));
       }}
       style={{
         ...row,
         ...(fixed ? { flexShrink: 0 } : shrink),
-        gap: t("metrics.pill_inset"),
+        minHeight: t("metrics.hit"),
+        height: t("metrics.hit"),
+        gap: t("space.xs"),
         paddingLeft: t(inset),
         paddingRight: t(inset),
         borderRadius: t("metrics.inner_radius"),
@@ -1283,6 +1316,15 @@ export function threadSections<T extends { thread: { busy: boolean }; depth: num
     ({ f, working }) => f.map((r) => ({ ...r, working })),
   );
 }
+function relativeTime(updatedAt: number): string {
+  if (!updatedAt || !Number.isFinite(updatedAt)) return "";
+  const ms = updatedAt > 1e12 ? updatedAt : updatedAt * 1000;
+  const sec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  if (sec < 60) return "now";
+  if (sec < 3600) return `${Math.floor(sec / 60)}m`;
+  if (sec < 86400) return `${Math.floor(sec / 3600)}h`;
+  return `${Math.floor(sec / 86400)}d`;
+}
 function Header({
   s,
   n,
@@ -1348,6 +1390,7 @@ function Header({
                 checked: t.id === s.threadId,
                 category: working ? "Working" : "Earlier",
                 deleteValue: `delete:${t.id}`,
+                ...(t.busy ? {} : { time: relativeTime(t.updatedAt) }),
               })),
             ],
           }).then((choice) => {
@@ -1364,12 +1407,78 @@ function Header({
       />
       <div style={{ flexGrow: 1 }} />
       <UI.ToolbarItem
+        label="Thread History"
+        title="Thread History"
+        disabled={!menu || blocked}
+        metadata={{
+          symbol: "clock",
+          menuAnchor: true,
+          hoverGroup: true,
+          hoverStyle: { background: t("colors.hover") },
+        }}
+        style={{
+          ...target,
+          ...row,
+          justifyContent: "center",
+          width: t("metrics.hit"),
+          height: t("metrics.hit"),
+          borderRadius: t("metrics.inner_radius"),
+          flexShrink: 0,
+          color: t("colors.secondary"),
+          symbolSize: t("metrics.symbol_panel"),
+        }}
+        onClick={(event) => {
+          if (!menu || blocked) return;
+          const threads = s.threads ?? [];
+          void menu({
+            anchor: Number(event.currentTarget),
+            picker: "threads",
+            search: true,
+            placeholder: "Search threads…",
+            options: [
+              ...(blocked ? [] : [{ label: "New Thread", value: "new" }]),
+              ...threadSections(nestedThreads(threads)).map(({ thread: th, depth, working }) => ({
+                label: `${"  ".repeat(depth)}${depth ? "↳ " : ""}${threadName(th.title)}${th.busy ? " · Working…" : ""}`,
+                value: `thread:${th.id}`,
+                checked: th.id === s.threadId,
+                category: working ? "Working" : "Earlier",
+                deleteValue: `delete:${th.id}`,
+                ...(th.busy ? {} : { time: relativeTime(th.updatedAt) }),
+              })),
+            ],
+          }).then((choice) => {
+            if (typeof choice !== "string") return;
+            if (choice === "new") send({ type: "newThread" });
+            else if (choice.startsWith("thread:")) {
+              const id = choice.slice(7);
+              if (id !== s.threadId && !blocked)
+                send({ type: "switchThread", id });
+            } else if (choice.startsWith("delete:"))
+              send({ type: "deleteThread", id: choice.slice(7) });
+          });
+        }}
+      />
+      <UI.ToolbarItem
         id="agent-new"
         label="New Thread"
         title="New Thread"
         disabled={blocked}
-        metadata={{ symbol: "plus" }}
-        style={{ flexShrink: 0, symbolSize: t("metrics.symbol_panel") }}
+        metadata={{
+          symbol: "plus",
+          hoverGroup: true,
+          hoverStyle: { background: t("colors.hover") },
+        }}
+        style={{
+          ...target,
+          ...row,
+          justifyContent: "center",
+          width: t("metrics.hit"),
+          height: t("metrics.hit"),
+          borderRadius: t("metrics.inner_radius"),
+          flexShrink: 0,
+          color: t("colors.secondary"),
+          symbolSize: t("metrics.symbol_panel"),
+        }}
         onClick={() => {
           if (!blocked) send({ type: "newThread" });
         }}
@@ -1629,7 +1738,7 @@ function Gate({
         <div style={{ ...card }} role="status" label={`${heading}. ${body}`}>
           <text style={strong}>{heading}</text>
           <text style={quiet}>{body}</text>
-          <div style={{ ...row }}>
+          <div style={{ ...row, flexWrap: "wrap", gap: t("space.md") }}>
             <UI.PushButton
               id="agent-connect-action"
               style={cardControl}
@@ -1682,10 +1791,13 @@ function Gate({
             label="Connection settings"
             tabIndex={0}
             onClick={() => send({ type: "openSettings" })}
+            metadata={{ hoverGroup: true, hoverStyle: { background: t("colors.hover") } }}
             style={{
               ...target,
               ...row,
               gap: t("metrics.gap"),
+              paddingLeft: t("space.md"),
+              paddingRight: t("space.md"),
               borderRadius: t("metrics.inner_radius"),
             }}
           >
@@ -1815,7 +1927,7 @@ function ErrorNotice({
   // When nothing was translated the message already is the raw text.
   const details = p.details !== p.message ? p.details : "";
   return (
-    <div id={id} role="alert" label={`${title}. ${p.message}`} style={{ ...column, gap: t("space.xs") }}>
+    <div id={id} role="alert" label={`${title}. ${p.message}`} style={card}>
       <div style={row}>
         <div style={glyphColumn}>
           <div
@@ -1827,7 +1939,7 @@ function ErrorNotice({
             }}
           />
         </div>
-        <text style={{ ...strong, ...shrink, fontSize: t("typography.body") }}>{title}</text>
+        <text style={{ ...strong, ...shrink, fontSize: t("typography.title") }}>{title}</text>
       </div>
       <div
         style={{
@@ -1839,7 +1951,7 @@ function ErrorNotice({
         <text style={{ ...quiet, ...shrink }}>{p.message}</text>
         {kept && <text style={{ ...quiet, ...shrink, color: t("colors.text") }}>{kept}</text>}
         {(retry || reconnect || details) && (
-          <div style={{ ...row, gap: t("metrics.text_padding") }}>
+          <div style={{ ...row, flexWrap: "wrap", gap: t("metrics.text_padding") }}>
             {reconnect && (
               <UI.PushButton
                 id={`${id}-sign-in`}
@@ -1853,6 +1965,7 @@ function ErrorNotice({
               <UI.PushButton
                 id={`${id}-retry`}
                 style={cardControl}
+                {...(reconnect ? {} : { role: "default" as const })}
                 label="Try Again"
                 disabled={retryDisabled}
                 onClick={retryDisabled ? undefined : retry}
@@ -2050,6 +2163,8 @@ function UserMessageView({
               ...column,
               ...shrink,
               background: t("colors.field"),
+              borderWidth: t("metrics.border"),
+              borderColor: t("colors.hairline"),
               borderRadius: t("metrics.panel_radius"),
               paddingLeft: t("space.xl"),
               paddingRight: t("space.xl"),
@@ -2638,11 +2753,14 @@ function PlanPreview({ s, send }: { s: Snapshot; send: Send }) {
         }
       />
       {allowed && (
-        <UI.PushButton
-          label="Apply change"
-          style={cardControl}
-          onClick={() => send({ type: "applyPlan" })}
-        />
+        <div style={{ ...row, justifyContent: "end", gap: t("metrics.text_padding") }}>
+          <UI.PushButton
+            label="Apply change"
+            role="default"
+            style={cardControl}
+            onClick={() => send({ type: "applyPlan" })}
+          />
+        </div>
       )}
     </div>
   );
@@ -2742,6 +2860,7 @@ function Result({
           {s.resultActions?.keep === true && (
             <UI.PushButton
               label="Keep Change"
+              role="default"
               style={cardControl}
               onClick={() => send({ type: "keepResult" })}
             />
@@ -2854,7 +2973,7 @@ function CutLine({ c, send, local }: { key?: string; c: ReviewCut; send: Send; l
         style={{
           ...target,
           ...row,
-          height: t("metrics.hit"),
+          height: t("metrics.row"),
           paddingRight: t("metrics.gap"),
           borderRadius: t("metrics.inner_radius"),
         }}
@@ -3113,7 +3232,7 @@ function Tools({
         style={{
           ...target,
           ...row,
-          height: t("metrics.hit"),
+          height: t("metrics.row"),
           paddingRight: t("metrics.gap"),
           borderRadius: t("metrics.inner_radius"),
         }}
@@ -3195,14 +3314,12 @@ function ToolLine({
         ? "stop.fill"
         : failed
           ? "circle.dashed"
-          : "checkmark"
+          : FAMILY_SYMBOL[d.family]
       : recovered
         ? "circle.dashed"
         : failed
           ? "exclamationmark.circle"
-          : thought
-            ? FAMILY_SYMBOL[d.family]
-            : "checkmark";
+          : FAMILY_SYMBOL[d.family];
   const exit = failed && !recovered && d.exitCode !== undefined && d.exitCode !== 0
     ? `exit ${d.exitCode}`
     : "";
@@ -3215,6 +3332,7 @@ function ToolLine({
           ? "Waiting"
           : "");
   const status = [word, exit].filter(Boolean).join(" · ");
+  const doneCheck = !running && !failed && !recovered && !thought && !status;
   const code = !thought && !d.task && !failed && ["run", "read", "edit", "search"].includes(d.family);
   const line = (
     <>
@@ -3281,11 +3399,22 @@ function ToolLine({
           {status}
         </text>
       )}
+      {doneCheck && (
+        <div
+          metadata={{ symbol: "checkmark" }}
+          style={{
+            color: t("colors.muted"),
+            symbolSize: t("metrics.symbol_inline"),
+            flexShrink: 0,
+            paddingLeft: t("metrics.gap"),
+          }}
+        />
+      )}
     </>
   );
   const lineStyle: Style = {
     ...row,
-    minHeight: t("metrics.hit"),
+    minHeight: t("metrics.row"),
     paddingRight: t("metrics.gap"),
     borderRadius: t("metrics.inner_radius"),
   };
@@ -3511,14 +3640,20 @@ function Question({
   const answered =
     Object.values(r.chosen).some((a) => a.length > 0) ||
     questions.some((q) => (local.typed[typedKey(str(q.id))] ?? "").trim());
+  const approval =
+    open &&
+    questions.length === 1 &&
+    str(questions[0]?.id) === "decision" &&
+    Array.isArray(questions[0]?.options) &&
+    questions[0]!.options.some((o) => /^allow/i.test(str(obj(o).label)));
   return (
     <div
       role="group"
       label={`Question from the agent: ${plain(str(questions[0]?.question))}`}
       metadata={{ rowId: r.id }}
       style={{
-        // Open, its options stand on the panel itself; settled, it is a card.
-        ...(open ? column : { ...card, background: t("colors.fill") }),
+        ...card,
+        ...(open ? {} : { background: t("colors.fill") }),
         gap: t("metrics.inset"),
       }}
     >
@@ -3547,7 +3682,43 @@ function Question({
             <Prose text={str(q.question)} />
             {open ? (
               <>
-                {options.length > 0 && (
+                {options.length > 0 && approval ? (
+                  <div
+                    role="radiogroup"
+                    label={plain(str(q.question))}
+                    style={{ ...row, flexWrap: "wrap", justifyContent: "end", gap: t("space.md") }}
+                  >
+                    {[...options].reverse().map((o) => {
+                      const label = str(o.label);
+                      const isPrimary = /^allow once$/i.test(label) || /^allow$/i.test(label);
+                      const isDeny = /^deny$/i.test(label);
+                      return (
+                        <UI.PushButton
+                          key={label}
+                          id={`${r.id}-${id}-${label}`}
+                          label={plain(label)}
+                          style={cardControl}
+                          {...(isPrimary
+                            ? { role: "default" as const }
+                            : isDeny
+                              ? { "data-pm-variant": "quiet" as const }
+                              : {})}
+                          onClick={() => {
+                            if (sent) return;
+                            send({
+                              type: "chooseAnswer",
+                              step: r.commandId,
+                              question: id,
+                              option: label,
+                            });
+                            setSent(true);
+                            send({ type: "answer", step: r.commandId, skip: false });
+                          }}
+                        />
+                      );
+                    })}
+                  </div>
+                ) : options.length > 0 && (
                   <div
                     role="radiogroup"
                     label={plain(str(q.question))}
@@ -3640,7 +3811,7 @@ function Question({
                 {multiple && options.length > 0 && (
                   <text style={faint}>Choose any that apply</text>
                 )}
-                {q.allowOther !== false && (
+                {!approval && q.allowOther !== false && (
                   <Field
                     id={`${r.id}-${id}-other`}
                     style={cardControl}
@@ -3719,7 +3890,7 @@ function Question({
           </div>
         );
       })}
-      {open && (typed || v.transport === "reply") && (
+      {!approval && open && (typed || v.transport === "reply") && (
         <div
           style={{
             ...row,
@@ -3839,7 +4010,8 @@ function Conversation({
             style={{
               ...target,
               ...row,
-              height: t("metrics.hit"),
+              ...shrink,
+              height: t("metrics.row"),
               paddingRight: t("metrics.gap"),
               borderRadius: t("metrics.inner_radius"),
             }}
@@ -3861,6 +4033,7 @@ function Conversation({
                 style={{
                   ...faint,
                   ...shrink,
+                  flexGrow: 1,
                   whiteSpace: "nowrap",
                   textOverflow: "ellipsis",
                   paddingLeft: t("metrics.gap"),
@@ -3904,9 +4077,10 @@ function Conversation({
             // The turn the person stopped picks up where it stopped, in
             // their own words; what Up next holds waits for its Send Now.
             <div style={{ ...row, paddingLeft: t("metrics.hit"), gap: t("space.xs") }}>
-              <QueueAction
+              <UI.PushButton
                 label="Resume"
                 title="Ask the agent to carry on from where it stopped"
+                style={cardControl}
                 onClick={() => resume("Carry on from where you stopped.")}
               />
             </div>
@@ -4920,11 +5094,6 @@ function Composer({
     });
   };
   const ready = !disabled && !submitting && s.sendable;
-  // Send and Stop are one circle at the row's end: a dim disc while there
-  // is nothing to send, the text ink once there is (or while a run can be
-  // stopped). With a draft during a run, Stop steps back beside Send.
-  // Send and Stop are rounded rectangles of the pill's highlight box (its
-  // height and corner), so the row reads as one family (no circles).
   function sendFace(lit: boolean): Style {
     return {
     ...row,
@@ -5098,9 +5267,9 @@ function Composer({
         style={{
           ...row,
           height: t("metrics.hit"),
-          marginTop: t("space.xl"),
+          marginTop: t("space.md"),
           marginBottom: t("space.md"),
-          paddingLeft: t("space.sm"),
+          paddingLeft: t("space.md"),
           paddingRight: t("space.md"),
           gap: t("space.xs"),
         }}
@@ -5699,10 +5868,8 @@ export function AgentView({
             ...target,
             overflow: "scroll",
             gap: t("metrics.agent_gap"),
-            // The welcome's rows are washed past their words, which start
-            // where a reply's do.
-            paddingLeft: t(welcome ? "metrics.text_padding" : "metrics.agent_gap"),
-            paddingRight: t(welcome ? "metrics.text_padding" : "metrics.agent_gap"),
+            paddingLeft: t("metrics.inset"),
+            paddingRight: t("metrics.inset"),
           }}
         >
           <div

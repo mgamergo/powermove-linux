@@ -1130,6 +1130,9 @@ impl pm_shell::integration::Integration for Bridge {
     #[cfg(target_os = "linux")]
     fn modal_active(&self, cx: &App) -> bool {
         let controller = self.0.read(cx);
+        if controller.agent_menu_active() {
+            return true;
+        }
         let owner = crate::seams::window::WindowRef::new(self.0.entity_id().as_u64());
         controller
             .compile_sheet_host
@@ -1138,7 +1141,9 @@ impl pm_shell::integration::Integration for Bridge {
     }
     #[cfg(target_os = "linux")]
     fn modal_key(&self, event: &KeyDownEvent, window: &mut Window, cx: &mut App) -> bool {
-        self.0.update(cx, |v, cx| v.embedded_sheet_key(event, window, cx))
+        self.0.update(cx, |v, cx| {
+            v.agent_menu_key(event, window, cx) || v.embedded_sheet_key(event, window, cx)
+        })
     }
     #[cfg(target_os = "linux")]
     fn home(&self, w: &mut Window, cx: &mut App) -> Option<AnyElement> {
@@ -1148,7 +1153,22 @@ impl pm_shell::integration::Integration for Bridge {
     }
     #[cfg(target_os = "linux")]
     fn workspace_overlay(&self, cx: &mut App) -> Option<AnyElement> {
-        self.0.update(cx, |v, cx| v.project_preview_element(cx))
+        self.0.update(cx, |v, cx| {
+            let preview = v.project_preview_element(cx);
+            let menu = v.agent_menu_overlay();
+            match (preview, menu) {
+                (None, None) => None,
+                (Some(a), None) | (None, Some(a)) => Some(a),
+                (Some(a), Some(b)) => Some(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .child(a)
+                        .child(b)
+                        .into_any_element(),
+                ),
+            }
+        })
     }
 
     #[cfg(target_os = "linux")]
