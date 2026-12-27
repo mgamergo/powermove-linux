@@ -349,17 +349,18 @@ impl MenuBar {
     /// `None` renders a leaf submenu without further nesting.
     fn render_items(
         &self,
-        id: &'static str,
+        id: (&'static str, usize),
         items: &[menu::Item],
         submenu: Option<Option<usize>>,
         t: &Tokens,
         window: &Window,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        let max_height = (window.viewport_size().height
-            - px(t.metrics.control + t.space.xl + t.space.md))
-        .max(px(t.metrics.row * 4.));
+        let max_height =
+            (window.viewport_size().height - px(t.space.md * 2.)).max(px(t.metrics.row * 4.));
         let inset = t.space.xs;
+        let max_inner_h =
+            (max_height - px(inset * 2. + t.metrics.border * 2.)).max(px(t.metrics.row));
         let radius = t.radius.lg;
         let row_inset = t.space.md + t.space.hair;
         let row_radius = t.radius.nested(radius, inset);
@@ -377,25 +378,16 @@ impl MenuBar {
                     .is_some_and(|checked| checked(item, cx))
         });
 
-        div()
-            .id(id)
-            .role(Role::Menu)
-            .relative()
-            .child(self.record_popup_bounds())
+        let list = div()
+            .id(("menu-scroll", id.1))
+            .flex()
+            .flex_col()
             .overflow_y_scroll()
-            .max_h(max_height)
-            .min_w(px(t.metrics.column_least + t.space.xl))
-            .p(px(inset))
-            .corner(t, radius)
-            .border_1()
-            .border_color(rgb(t.colors.hairline))
-            .bg(rgb(t.colors.floating))
-            .elevated(t, Elevation::Menu)
-            .font_family(pm_design::TEXT_FONT)
-            .text_size(px(t.typography.body))
+            .max_h(max_inner_h)
             .children(resolved.iter().enumerate().map(|(index, item)| {
                 if item.label.is_empty() {
                     return div()
+                        .flex_shrink_0()
                         .h(px(t.metrics.border))
                         .my(px(inset))
                         .mx(px(row_inset))
@@ -409,10 +401,12 @@ impl MenuBar {
                 if let Some(sub_items) = children {
                     let has_children = !sub_items.is_empty();
                     let sub_open = has_children && submenu.flatten() == Some(index);
+                    let sub_scroll_key = (id.1 + 1) * 1000 + index;
                     let row = div()
                         .id(("menu-sub", index))
                         .role(Role::MenuItem)
                         .relative()
+                        .flex_shrink_0()
                         .h(px(t.metrics.row))
                         .rounded(px(row_radius))
                         .px(px(row_inset))
@@ -490,16 +484,20 @@ impl MenuBar {
                                     .top(px(-inset))
                                     .pl(px(t.space.xs))
                                     .child(
-                                        deferred(anchored().snap_to_window().child(
-                                            self.render_items(
-                                                "desktop-submenu",
-                                                &sub_items,
-                                                None,
-                                                t,
-                                                window,
-                                                cx,
-                                            ),
-                                        ))
+                                        deferred(
+                                            anchored()
+                                                .snap_to_window_with_margin(Edges::all(px(
+                                                    t.space.md,
+                                                )))
+                                                .child(self.render_items(
+                                                    ("desktop-submenu", sub_scroll_key),
+                                                    &sub_items,
+                                                    None,
+                                                    t,
+                                                    window,
+                                                    cx,
+                                                )),
+                                        )
                                         .priority(3),
                                     ),
                             )
@@ -533,6 +531,7 @@ impl MenuBar {
                 div()
                     .id(("menu-row", index))
                     .role(Role::MenuItem)
+                    .flex_shrink_0()
                     .h(px(t.metrics.row))
                     .rounded(px(row_radius))
                     .px(px(row_inset))
@@ -608,29 +607,57 @@ impl MenuBar {
                             }))
                     })
                     .into_any_element()
-            }))
+            }));
+
+        div()
+            .id(id)
+            .role(Role::Menu)
+            .relative()
+            .occlude()
+            .child(self.record_popup_bounds())
+            .flex()
+            .flex_col()
+            .max_h(max_height)
+            .min_w(px(t.metrics.column_least + t.space.xl))
+            .p(px(inset))
+            .corner(t, radius)
+            .border_1()
+            .border_color(rgb(t.colors.hairline))
+            .bg(rgb(t.colors.floating))
+            .elevated(t, Elevation::Menu)
+            .font_family(pm_design::TEXT_FONT)
+            .text_size(px(t.typography.body))
+            .child(list)
     }
 
     fn popup(
         &self,
+        menu_index: usize,
         items: &[menu::Item],
         open_submenu: Option<usize>,
         t: &Tokens,
         window: &Window,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        self.render_items("desktop-menu", items, Some(open_submenu), t, window, cx)
-            .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                if this
-                    .popup_bounds
-                    .borrow()
-                    .iter()
-                    .any(|bounds| bounds.contains(&event.position))
-                {
-                    return;
-                }
-                this.dismiss(cx);
-            }))
+        self.render_items(
+            ("desktop-menu", menu_index),
+            items,
+            Some(open_submenu),
+            t,
+            window,
+            cx,
+        )
+        .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, _, cx| {
+            if this
+                .popup_bounds
+                .borrow()
+                .iter()
+                .any(|bounds| bounds.contains(&event.position))
+            {
+                return;
+            }
+            this.dismiss(cx);
+        }))
     }
 
     fn collapsed_popup(
@@ -641,41 +668,27 @@ impl MenuBar {
         window: &Window,
         cx: &Context<Self>,
     ) -> impl IntoElement {
+        let max_height =
+            (window.viewport_size().height - px(t.space.md * 2.)).max(px(t.metrics.row * 4.));
         let inset = t.space.xs;
+        let max_inner_h =
+            (max_height - px(inset * 2. + t.metrics.border * 2.)).max(px(t.metrics.row));
         let radius = t.radius.lg;
         let row_inset = t.space.md + t.space.hair;
         let row_radius = t.radius.nested(radius, inset);
-        div()
-            .id("desktop-collapsed-menu")
-            .role(Role::Menu)
-            .relative()
-            .child(self.record_popup_bounds())
-            .min_w(px(t.metrics.toolbar_title_width + t.space.xxl))
-            .p(px(inset))
-            .corner(t, radius)
-            .border_1()
-            .border_color(rgb(t.colors.hairline))
-            .bg(rgb(t.colors.floating))
-            .elevated(t, Elevation::Menu)
-            .font_family(pm_design::TEXT_FONT)
-            .text_size(px(t.typography.body))
-            .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                if this
-                    .popup_bounds
-                    .borrow()
-                    .iter()
-                    .any(|bounds| bounds.contains(&event.position))
-                {
-                    return;
-                }
-                this.dismiss(cx);
-            }))
+        let list = div()
+            .id("desktop-collapsed-scroll")
+            .flex()
+            .flex_col()
+            .overflow_y_scroll()
+            .max_h(max_inner_h)
             .children(self.menus.iter().enumerate().map(|(index, (name, items))| {
                 let active = open_menu == Some(index);
                 div()
                     .id(("collapsed-menu-row", index))
                     .role(Role::MenuItem)
                     .relative()
+                    .flex_shrink_0()
                     .h(px(t.metrics.row))
                     .rounded(px(row_radius))
                     .px(px(row_inset))
@@ -711,21 +724,53 @@ impl MenuBar {
                                 .top(px(-inset))
                                 .pl(px(t.space.xs))
                                 .child(
-                                    deferred(anchored().snap_to_window().child(
-                                        self.render_items(
-                                            "desktop-menu",
-                                            items,
-                                            Some(open_submenu),
-                                            t,
-                                            window,
-                                            cx,
-                                        ),
-                                    ))
+                                    deferred(
+                                        anchored()
+                                            .snap_to_window_with_margin(Edges::all(px(t.space.md)))
+                                            .child(self.render_items(
+                                                ("desktop-menu", index),
+                                                items,
+                                                Some(open_submenu),
+                                                t,
+                                                window,
+                                                cx,
+                                            )),
+                                    )
                                     .priority(2),
                                 ),
                         )
                     })
+            }));
+        div()
+            .id("desktop-collapsed-menu")
+            .role(Role::Menu)
+            .relative()
+            .occlude()
+            .child(self.record_popup_bounds())
+            .flex()
+            .flex_col()
+            .max_h(max_height)
+            .min_w(px(t.metrics.toolbar_title_width + t.space.xxl))
+            .p(px(inset))
+            .corner(t, radius)
+            .border_1()
+            .border_color(rgb(t.colors.hairline))
+            .bg(rgb(t.colors.floating))
+            .elevated(t, Elevation::Menu)
+            .font_family(pm_design::TEXT_FONT)
+            .text_size(px(t.typography.body))
+            .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                if this
+                    .popup_bounds
+                    .borrow()
+                    .iter()
+                    .any(|bounds| bounds.contains(&event.position))
+                {
+                    return;
+                }
+                this.dismiss(cx);
             }))
+            .child(list)
     }
 }
 
@@ -804,15 +849,19 @@ impl Render for MenuBar {
                                     .left_0()
                                     .pt(px(t.space.xs))
                                     .child(
-                                        deferred(anchored().snap_to_window().child(
-                                            self.collapsed_popup(
-                                                open_menu,
-                                                open_submenu,
-                                                t,
-                                                window,
-                                                cx,
-                                            ),
-                                        ))
+                                        deferred(
+                                            anchored()
+                                                .snap_to_window_with_margin(Edges::all(px(
+                                                    t.space.md,
+                                                )))
+                                                .child(self.collapsed_popup(
+                                                    open_menu,
+                                                    open_submenu,
+                                                    t,
+                                                    window,
+                                                    cx,
+                                                )),
+                                        )
                                         .priority(1),
                                     ),
                             )
@@ -876,13 +925,18 @@ impl Render for MenuBar {
                                 .left_0()
                                 .pt(px(t.space.xs))
                                 .child(
-                                    deferred(anchored().snap_to_window().child(self.popup(
-                                        items,
-                                        open_submenu,
-                                        t,
-                                        window,
-                                        cx,
-                                    )))
+                                    deferred(
+                                        anchored()
+                                            .snap_to_window_with_margin(Edges::all(px(t.space.md)))
+                                            .child(self.popup(
+                                                index,
+                                                items,
+                                                open_submenu,
+                                                t,
+                                                window,
+                                                cx,
+                                            )),
+                                    )
                                     .priority(1),
                                 ),
                         )

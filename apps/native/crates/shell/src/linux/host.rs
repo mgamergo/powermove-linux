@@ -1542,21 +1542,24 @@ impl Host {
             .bg(rgb(c.window));
 
         let chrome = if let Some(tools) = center_tools {
-            if compact_menus {
-                bar.child(left_inner.flex_1())
-                    .child(tools)
-                    .child(right_inner.flex_1())
-            } else {
-                let inner = (vw - 2. * m.dock_gap).max(0.);
-                let centre_est = 5. * m.control + 4. * t.space.hair + 2. * t.space.sm;
-                let half = ((inner - centre_est - 2. * t.space.lg) / 2.).max(0.);
-                let left_w = half
-                    .max(m.column_most)
-                    .min((inner - centre_est - 2. * t.space.lg - m.sidebar).max(0.));
-                bar.child(left_inner.w(px(left_w)).flex_none())
-                    .child(tools)
-                    .child(right_inner.flex_1())
-            }
+            let inner = (vw - 2. * m.dock_gap).max(0.);
+            let centre_est = 5. * m.control + 4. * t.space.hair + 2. * t.space.sm;
+            let half = ((inner - centre_est - 2. * t.space.lg) / 2.).max(0.);
+            let right_reserve = m.sidebar
+                + if client && !window.is_fullscreen() {
+                    m.control * 3.
+                } else {
+                    0.
+                };
+            let max_left = (inner - centre_est - 2. * t.space.lg - right_reserve).max(half);
+            bar.child(
+                left_inner
+                    .min_w(px(half))
+                    .max_w(px(max_left))
+                    .flex_shrink(1.),
+            )
+            .child(tools)
+            .child(right_inner.flex_1())
         } else {
             bar.child(left_inner.flex_1()).child(right_inner)
         };
@@ -1574,35 +1577,24 @@ impl Host {
         };
         let radius = t.radius.lg;
         let inset = t.space.xs;
+        let max_height = (viewport.height - px(t.space.md * 2.)).max(px(m.row * 4.));
+        let max_inner_h = (max_height - px(inset * 2. + m.border * 2.)).max(px(m.row));
         let row_inset = t.space.md + t.space.hair;
         let row_radius = t.radius.nested(radius, inset);
         let has_checks = popup
             .entries
             .iter()
             .any(|entry| !entry.label.is_empty() && entry.checked);
-        let menu = div()
-            .id("shell-context-menu")
-            .role(Role::Menu)
+        let menu_rows = div()
+            .id("shell-context-menu-scroll")
+            .flex()
+            .flex_col()
             .overflow_y_scroll()
-            .max_h((viewport.height - px(self.toolbar_inset())).max(px(m.row * 4.)))
-            .min_w(px(m.column_least))
-            .p(px(inset))
-            .corner(t, radius)
-            .border_1()
-            .border_color(rgb(c.hairline))
-            .bg(rgb(c.floating))
-            .elevated(t, Elevation::Menu)
-            .font_family(pm_design::TEXT_FONT)
-            .text_size(px(t.typography.body))
-            .on_mouse_down_out(cx.listener(|editor, _, _, cx| {
-                if let Some(host) = &editor.host {
-                    host.borrow().dismiss_transients();
-                }
-                cx.notify();
-            }))
+            .max_h(max_inner_h)
             .children(popup.entries.iter().enumerate().map(|(index, entry)| {
                 if entry.label.is_empty() {
                     return div()
+                        .flex_shrink_0()
                         .h(px(m.border))
                         .my(px(inset))
                         .mx(px(row_inset))
@@ -1612,6 +1604,7 @@ impl Host {
                 if entry.header {
                     return div()
                         .id(("ctx-header", index))
+                        .flex_shrink_0()
                         .h(px(m.row - t.space.xs))
                         .px(px(row_inset))
                         .flex()
@@ -1657,6 +1650,7 @@ impl Host {
                 div()
                     .id(index)
                     .role(Role::MenuItem)
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_between()
@@ -1741,12 +1735,43 @@ impl Host {
                     })
                     .into_any_element()
             }));
+        let menu = div()
+            .id("shell-context-menu")
+            .role(Role::Menu)
+            .relative()
+            .occlude()
+            .flex()
+            .flex_col()
+            .max_h(max_height)
+            .min_w(px(m.column_least))
+            .p(px(inset))
+            .corner(t, radius)
+            .border_1()
+            .border_color(rgb(c.hairline))
+            .bg(rgb(c.floating))
+            .elevated(t, Elevation::Menu)
+            .font_family(pm_design::TEXT_FONT)
+            .text_size(px(t.typography.body))
+            .on_mouse_down_out(cx.listener(|editor, _, _, cx| {
+                if let Some(host) = &editor.host {
+                    host.borrow().dismiss_transients();
+                }
+                cx.notify();
+            }))
+            .child(menu_rows);
         chrome.child(
             div()
                 .absolute()
                 .left(popup.at.x)
                 .top(popup.at.y)
-                .child(deferred(anchored().snap_to_window().child(menu)).priority(2)),
+                .child(
+                    deferred(
+                        anchored()
+                            .snap_to_window_with_margin(Edges::all(px(t.space.md)))
+                            .child(menu),
+                    )
+                    .priority(2),
+                ),
         )
     }
 }
