@@ -181,6 +181,8 @@ pub(crate) struct LinuxHome {
     focus: FocusHandle,
     motion: Motion<u64>,
     open_menu: Option<HomeMenu>,
+    dismissed_menu: Option<HomeMenu>,
+    suppress_menu_click: Option<HomeMenu>,
     notice: Option<String>,
     new_project_sheet: Option<SheetId>,
     /// Media the New Project sheet's project is for.
@@ -272,6 +274,8 @@ impl LinuxHome {
             focus: cx.focus_handle().tab_stop(true),
             motion: Motion::default(),
             open_menu: None,
+            dismissed_menu: None,
+            suppress_menu_click: None,
             notice: None,
             new_project_sheet: None,
             import: None,
@@ -290,6 +294,31 @@ impl LinuxHome {
 
     fn motion(&mut self) -> &mut Motion<u64> {
         &mut self.motion
+    }
+
+    fn menu_trigger_down(&mut self, target: HomeMenu) {
+        self.suppress_menu_click =
+            (self.dismissed_menu.as_ref() == Some(&target)).then_some(target);
+    }
+
+    fn toggle_menu(
+        &mut self,
+        target: HomeMenu,
+        select_card: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.suppress_menu_click.take().as_ref() == Some(&target) {
+            return;
+        }
+        self.open_menu = if self.open_menu.as_ref() == Some(&target) {
+            None
+        } else {
+            if let Some(id) = select_card {
+                let _ = self.controller.select(id);
+            }
+            Some(target)
+        };
+        cx.notify();
     }
 
     pub(crate) fn clear_search_input(&mut self, cx: &mut Context<Self>) {
@@ -915,7 +944,7 @@ impl LinuxHome {
             .min_w(px(184.))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down_out(cx.listener(|home, _, _, cx| {
-                home.open_menu = None;
+                home.dismissed_menu = home.open_menu.take();
                 cx.notify();
             }));
         for (idx, item) in items.into_iter().enumerate() {
@@ -1157,17 +1186,19 @@ impl LinuxHome {
                     Weight::Semibold,
                     c.white,
                 ))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener({
+                        let more_id = more_id.clone();
+                        move |home, _, _, cx| {
+                            cx.stop_propagation();
+                            home.menu_trigger_down(HomeMenu::Card(more_id.clone()));
+                        }
+                    }),
+                )
                 .on_click(cx.listener(move |home, _, _, cx| {
                     cx.stop_propagation();
-                    let target = HomeMenu::Card(more_id.clone());
-                    home.open_menu = if home.open_menu.as_ref() == Some(&target) {
-                        None
-                    } else {
-                        let _ = home.controller.select(&more_id);
-                        Some(target)
-                    };
-                    cx.notify();
+                    home.toggle_menu(HomeMenu::Card(more_id.clone()), Some(&more_id), cx);
                 }))
                 .when(menu_open, |btn| {
                     btn.child(
@@ -1358,17 +1389,19 @@ impl LinuxHome {
                         Weight::Medium,
                         if menu_open { c.text } else { c.secondary },
                     ))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener({
+                            let more_id = more_id.clone();
+                            move |home, _, _, cx| {
+                                cx.stop_propagation();
+                                home.menu_trigger_down(HomeMenu::Card(more_id.clone()));
+                            }
+                        }),
+                    )
                     .on_click(cx.listener(move |home, _, _, cx| {
                         cx.stop_propagation();
-                        let target = HomeMenu::Card(more_id.clone());
-                        home.open_menu = if home.open_menu.as_ref() == Some(&target) {
-                            None
-                        } else {
-                            let _ = home.controller.select(&more_id);
-                            Some(target)
-                        };
-                        cx.notify();
+                        home.toggle_menu(HomeMenu::Card(more_id.clone()), Some(&more_id), cx);
                     }))
             })
             .when(menu_open, |btn| {
@@ -1652,7 +1685,7 @@ impl LinuxHome {
             .min_w(px(176.))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down_out(cx.listener(|home, _, _, cx| {
-                home.open_menu = None;
+                home.dismissed_menu = home.open_menu.take();
                 cx.notify();
             }))
             .child(item(Sort::Recent, "home-sort-recent"))
@@ -1821,14 +1854,16 @@ impl LinuxHome {
                 .debug_selector(|| "home-sort".into())
                 .cursor_pointer()
                 .when(sort_open, |d| d.bg(ink(c.text, t.translucency.selected)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|home, _, _, cx| {
+                        cx.stop_propagation();
+                        home.menu_trigger_down(HomeMenu::Sort);
+                    }),
+                )
                 .on_click(cx.listener(|home, _, _, cx| {
                     cx.stop_propagation();
-                    home.open_menu = if home.open_menu == Some(HomeMenu::Sort) {
-                        None
-                    } else {
-                        Some(HomeMenu::Sort)
-                    };
-                    cx.notify();
+                    home.toggle_menu(HomeMenu::Sort, None, cx);
                 })),
             )
             .when(sort_open, |d| {
@@ -2220,6 +2255,10 @@ impl Render for LinuxHome {
             .flex()
             .bg(rgb(c.window))
             .text_color(rgb(c.text))
+            .capture_any_mouse_down(cx.listener(|home, _, _, _| {
+                home.dismissed_menu = None;
+                home.suppress_menu_click = None;
+            }))
             .text_role(&tokens, Text::Body)
             .font_family(pm_design::TEXT_FONT)
             .on_key_down(cx.listener(|home, event: &KeyDownEvent, window, cx| {

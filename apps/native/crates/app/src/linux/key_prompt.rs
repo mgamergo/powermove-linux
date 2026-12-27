@@ -4,7 +4,7 @@ use pm_agents::account::Accounts;
 use pm_design::Text;
 use pm_shell::kit::{Button as KitButton, Kit, Recipes, editing_edge, well_edge};
 use pm_shell::motion::Motion;
-use pm_shell::text_input::{TextInputKind, TextInputView};
+use pm_shell::text_input::{Edit, TextInputKind, TextInputView};
 use std::{
     sync::{Arc, mpsc},
     time::Duration,
@@ -61,6 +61,8 @@ pub(super) struct KeyPrompt {
     kind: Kind,
     accounts: Arc<Accounts>,
     field: Entity<TextInputView>,
+    cancel_focus: FocusHandle,
+    save_focus: FocusHandle,
     error: Option<String>,
     saving: bool,
     window: AnyWindowHandle,
@@ -84,8 +86,63 @@ fn install_close_guard(window: &mut Window, cx: &App) {
 }
 
 impl KeyPrompt {
+    fn new(
+        kind: Kind,
+        accounts: Arc<Accounts>,
+        field: Entity<TextInputView>,
+        window: &mut Window,
+        tokens: pm_design::Tokens,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        cx.subscribe_in(&field, window, |prompt, _, event: &Edit, window, cx| {
+            match event {
+                Edit::Enter if !prompt.saving => prompt.submit(window, cx),
+                Edit::Cancel if !prompt.saving => prompt.dismiss(window, cx),
+                _ => {}
+            }
+        })
+        .detach();
+        Self {
+            kind,
+            accounts,
+            field,
+            cancel_focus: cx.focus_handle().tab_stop(true),
+            save_focus: cx.focus_handle().tab_stop(true),
+            error: None,
+            saving: false,
+            window: window.window_handle(),
+            tokens,
+            motion: Motion::default(),
+        }
+    }
+
     fn motion(&mut self) -> &mut Motion<u64> {
         &mut self.motion
+    }
+
+    fn focus_tab(&self, reverse: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving {
+            return;
+        }
+        let order = [
+            self.field.read(cx).focus.clone(),
+            self.cancel_focus.clone(),
+            self.save_focus.clone(),
+        ];
+        let current = order
+            .iter()
+            .position(|focus| focus.contains_focused(window, cx));
+        let len = order.len();
+        let next = current.map_or(if reverse { len - 1 } else { 0 }, |index| {
+            if reverse {
+                (index + len - 1) % len
+            } else {
+                (index + 1) % len
+            }
+        });
+        window.note_keyboard_input();
+        window.focus(&order[next], cx);
+        cx.notify();
     }
 
     fn save(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -182,15 +239,16 @@ fn action_button(
     kit: &Kit,
     id: &'static str,
     label: &'static str,
-    primary: bool,
-    enabled: bool,
+    kind: KitButton,
+    prompt: &KeyPrompt,
     cx: &mut Context<KeyPrompt>,
-    click: fn(&mut KeyPrompt, &ClickEvent, &mut Window, &mut Context<KeyPrompt>),
 ) -> Stateful<Div> {
-    let kind = if primary {
-        KitButton::Primary
+    let enabled = !prompt.saving;
+    let primary = kind == KitButton::Primary;
+    let focus = if primary {
+        &prompt.save_focus
     } else {
-        KitButton::Neutral
+        &prompt.cancel_focus
     };
     let (ring, ring_w, _) = kit.t.focus_ring();
     kit.button(id, label, kind, None, None)
@@ -199,10 +257,25 @@ fn action_button(
         .when(enabled, |button| {
             button
                 .cursor_pointer()
-                .focusable()
-                .tab_stop(true)
+                .track_focus(focus)
                 .focus_visible_style(move |s| s.border(px(ring_w)).border_color(rgb(ring)))
-                .on_click(cx.listener(click))
+                .on_key_down(cx.listener(move |prompt, event: &KeyDownEvent, window, cx| {
+                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                        cx.stop_propagation();
+                        if primary {
+                            prompt.save(&ClickEvent::default(), window, cx);
+                        } else {
+                            prompt.cancel(&ClickEvent::default(), window, cx);
+                        }
+                    }
+                }))
+                .on_click(cx.listener(move |prompt, event, window, cx| {
+                    if primary {
+                        prompt.save(event, window, cx);
+                    } else {
+                        prompt.cancel(event, window, cx);
+                    }
+                }))
         })
 }
 
@@ -265,9 +338,9 @@ impl Render for KeyPrompt {
             .font_family(pm_design::TEXT_FONT)
             .on_key_down(cx.listener(|prompt, event: &KeyDownEvent, window, cx| {
                 match event.keystroke.key.as_str() {
-                    "enter" if !prompt.saving => {
+                    "tab" => {
                         cx.stop_propagation();
-                        prompt.submit(window, cx);
+                        prompt.focus_tab(event.keystroke.modifiers.shift, window, cx);
                     }
                     "escape" if !prompt.saving => {
                         cx.stop_propagation();
@@ -336,19 +409,17 @@ impl Render for KeyPrompt {
                             &kit,
                             "cancel",
                             "Cancel",
-                            false,
-                            !self.saving,
+                            KitButton::Neutral,
+                            self,
                             cx,
-                            KeyPrompt::cancel,
                         ))
                         .child(action_button(
                             &kit,
                             "save",
                             if self.saving { "Saving…" } else { "Save" },
-                            true,
-                            !self.saving,
+                            KitButton::Primary,
+                            self,
                             cx,
-                            KeyPrompt::save,
                         )),
                 ),
         )
@@ -392,16 +463,7 @@ pub(super) fn open(kind: Kind, accounts: Arc<Accounts>, parent: &mut Window, cx:
                 });
                 let focus = field.read(cx).focus.clone();
                 window.focus(&focus, cx);
-                KeyPrompt {
-                    kind,
-                    accounts,
-                    field,
-                    error: None,
-                    saving: false,
-                    window: window.window_handle(),
-                    tokens,
-                    motion: Motion::default(),
-                }
+                KeyPrompt::new(kind, accounts, field, window, tokens, cx)
             })
         }) {
             eprintln!("Provider key prompt: {error}");
@@ -468,16 +530,7 @@ mod tests {
             });
             *install.borrow_mut() = Some(field.clone());
             install_close_guard(window, cx);
-            KeyPrompt {
-                kind,
-                accounts,
-                field,
-                error: None,
-                saving: false,
-                window: window.window_handle(),
-                tokens,
-                motion: Motion::default(),
-            }
+            KeyPrompt::new(kind, accounts, field, window, tokens, cx)
         });
         (window, out.borrow_mut().take().unwrap())
     }

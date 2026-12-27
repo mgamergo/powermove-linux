@@ -425,7 +425,11 @@ impl WelcomeView {
                 })
         } else {
             element
-                .bg(rgb(c.raised))
+                .bg(rgb(if cfg!(target_os = "linux") {
+                    c.raised
+                } else {
+                    c.panel_secondary
+                }))
                 .text_color(rgb(c.text))
                 .when(cfg!(target_os = "linux"), |d| {
                     d.elevated(t, Elevation::Raised)

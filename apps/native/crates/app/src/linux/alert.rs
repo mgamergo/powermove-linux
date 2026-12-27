@@ -778,6 +778,12 @@ impl AlertPresenter {
         .cursor_pointer()
         .when_some(focus, |btn, focus| btn.track_focus(focus))
         .focus_visible_style(move |style| style.border(px(ring_w)).border_color(rgb(ring)))
+        .on_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
+            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                cx.stop_propagation();
+                view.finish(id, |state| state.press_index(index), window, cx);
+            }
+        }))
         .on_click(cx.listener(move |view, _, window, cx| {
             cx.stop_propagation();
             view.finish(id, |state| state.press_index(index), window, cx);
