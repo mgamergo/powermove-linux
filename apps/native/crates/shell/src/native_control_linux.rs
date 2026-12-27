@@ -10,7 +10,7 @@ pub use crate::control::{ControlSpec, Kind};
 use crate::control_gpui::{ControlHandle, GpuiControl};
 use gpui::{prelude::*, *};
 use serde_json::Value;
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::{Cell, RefCell}, rc::Rc};
 
 #[derive(Clone, Copy, PartialEq)]
 pub struct BuildSnapshot {
@@ -51,8 +51,9 @@ pub struct NativeControl {
     rows: Option<RowSource>,
     display: Option<String>,
     placeholder: RefCell<Option<String>>,
+    focus_pending: Cell<bool>,
     host_revision: Option<u64>,
-    host_value: Option<String>,
+    pending_host_value: Option<String>,
     kind: Kind,
     menu_open: bool,
     popup_width: Option<f32>,
@@ -87,8 +88,9 @@ impl NativeControl {
             rows: None,
             display: None,
             placeholder: RefCell::new(None),
+            focus_pending: Cell::new(false),
             host_revision: None,
-            host_value: None,
+            pending_host_value: None,
             kind,
             menu_open: false,
             popup_width: None,
@@ -124,7 +126,7 @@ impl NativeControl {
     }
 
     pub fn width(&self) -> f32 {
-        self.width
+        self.popup_width.unwrap_or(self.width)
     }
 
     pub fn height(&self) -> f32 {
@@ -132,9 +134,7 @@ impl NativeControl {
     }
 
     pub fn focus(&self) {
-        // Focusing needs the window. v4 focus paths render before they focus;
-        // on Linux keyboard focus remains with the GPUI focus handle inside
-        // the child control, so this contract method is intentionally inert.
+        self.focus_pending.set(true);
     }
 
     pub fn set_tab_index(&mut self, index: isize) {
@@ -142,9 +142,9 @@ impl NativeControl {
     }
 
     pub fn host_text(&mut self, text: &str, revision: u64) {
-        if revision >= self.host_revision.unwrap_or(0) {
+        if self.host_revision.is_none_or(|prev| revision > prev) {
             self.host_revision = Some(revision);
-            self.host_value = Some(text.to_owned());
+            self.pending_host_value = Some(text.to_owned());
         }
     }
 
@@ -221,11 +221,18 @@ impl NativeControl {
             .filter(|rows| !rows.is_empty())
             .unwrap_or_else(|| options.to_vec());
         let value = self
-            .host_value
-            .as_ref()
-            .map(|text| Value::String(text.clone()))
+            .pending_host_value
+            .take()
+            .map(Value::String)
             .unwrap_or_else(|| value.clone());
+        let display = self.display.clone();
+        let row_source = self.rows.clone();
+        let popup_width = self.popup_width;
+        let popup_minimum = self.popup_minimum;
         self.inner.update(cx, |control, cx| {
+            control.set_display(display);
+            control.set_row_source(row_source);
+            control.set_popup_width(popup_width, popup_minimum);
             control.set_value(value, rows, cx);
             control.set_enabled(!disabled, cx);
         });
@@ -237,20 +244,38 @@ impl NativeControl {
 }
 
 impl Render for NativeControl {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.pending_style.is_some() || self.pending_look.is_some() {
-            self.inner.update(cx, |control, cx| {
-                control.apply_theme(self.pending_style.take().map(|s| *s), self.pending_look.take(), cx);
-            });
-        }
-        if let Some(placeholder) = self.placeholder.borrow_mut().take() {
-            self.inner.update(cx, |control, cx| {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let fill_width = self.fill || self.stretch;
+        let display = self.display.clone();
+        let row_source = self.rows.clone();
+        let popup_width = self.popup_width;
+        let popup_minimum = self.popup_minimum;
+        let placeholder = self.placeholder.borrow_mut().take();
+        let pending_style = self.pending_style.take().map(|s| *s);
+        let pending_look = self.pending_look.take();
+        let host_value = self.pending_host_value.take();
+        let focus_now = self.focus_pending.replace(false);
+        self.inner.update(cx, |control, cx| {
+            control.set_fill_width(fill_width);
+            control.set_display(display);
+            control.set_row_source(row_source);
+            control.set_popup_width(popup_width, popup_minimum);
+            if pending_style.is_some() || pending_look.is_some() {
+                control.apply_theme(pending_style, pending_look, cx);
+            }
+            if let Some(placeholder) = placeholder {
                 control.set_label(&placeholder, cx);
-            });
-        }
+            }
+            if let Some(text) = host_value {
+                control.set_text_value(text, cx);
+            }
+            if focus_now {
+                control.focus_input(window, cx);
+            }
+        });
         let (filters, alpha) = reveal_paint(self.build);
         div()
-            .when(self.fill || self.stretch, |div| div.w_full())
+            .when(fill_width || self.kind == Kind::Search, |div| div.w_full())
             .filter(filters)
             .opacity(alpha)
             .child(self.inner.clone())

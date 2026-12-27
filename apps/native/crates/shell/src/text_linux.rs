@@ -98,8 +98,10 @@ pub struct TextField {
     pending_placeholder: Option<String>,
     pending_tokens: Option<pm_design::Tokens>,
     bare: bool,
+    segment: bool,
     inline_name: bool,
     ink: Option<u32>,
+    padding: Option<Edges<Pixels>>,
     _subscription: Subscription,
 }
 
@@ -176,8 +178,10 @@ impl TextField {
             pending_placeholder: None,
             pending_tokens: None,
             bare: false,
+            segment: false,
             inline_name: false,
             ink: None,
+            padding: None,
             _subscription: subscription,
         }
     }
@@ -217,7 +221,13 @@ impl TextField {
         self.prefix = prefix;
     }
 
-    pub fn set_segment(&mut self, _segment: bool) {}
+    pub fn set_segment(&mut self, segment: bool) {
+        self.segment = segment;
+    }
+
+    pub fn set_padding(&mut self, padding: Option<Edges<Pixels>>) {
+        self.padding = padding;
+    }
 
     pub fn host_set(&self, revision: u64) -> bool {
         self.host_value != revision
@@ -422,24 +432,146 @@ impl Render for TextField {
         }
         let (filters, alpha) = crate::native_control::reveal_paint(self.build);
         let tokens = self.inner.read(cx).tokens.clone();
+        let editing = self.inner.read(cx).is_editing_in(window);
+        let multiline = matches!(self.kind, TextKind::Multiline | TextKind::Composer);
         let has_prefix = self.prefix.is_some();
-        div()
+        let numeric = self.kind.number();
+        let ink = self.ink.unwrap_or(tokens.colors.text);
+
+        if multiline {
+            let pad = self.padding.unwrap_or_else(|| {
+                if self.kind == TextKind::Composer {
+                    Edges {
+                        top: px(tokens.metrics.text_padding),
+                        right: px(tokens.metrics.text_padding),
+                        bottom: px(tokens.space.xs),
+                        left: px(tokens.metrics.text_padding),
+                    }
+                } else {
+                    Edges {
+                        top: px(tokens.space.xs),
+                        right: px(tokens.metrics.gap),
+                        bottom: px(tokens.space.xs),
+                        left: px(tokens.metrics.gap),
+                    }
+                }
+            });
+            return div()
+                .relative()
+                .w_full()
+                .filter(filters)
+                .opacity(alpha)
+                .pt(pad.top)
+                .pr(pad.right)
+                .pb(pad.bottom)
+                .pl(pad.left)
+                .text_color(rgb(ink))
+                .text_size(px(tokens.typography.body))
+                .font_family(pm_design::TEXT_FONT)
+                .when(!self.bare && !self.segment, |d| {
+                    let over = crate::kit::ink(tokens.colors.text, tokens.translucency.selected);
+                    d.rounded(px(tokens.metrics.control_radius))
+                        .bg(rgb(tokens.colors.field))
+                        .shadow(if editing {
+                            crate::kit::editing_edge(&tokens)
+                        } else {
+                            crate::kit::well_edge(&tokens)
+                        })
+                        .when(!editing, |d| d.hover_style(move |s| s.bg(over)))
+                })
+                .child(self.inner.clone())
+                .into_any_element();
+        }
+
+        let pl = if self.bare {
+            0.
+        } else if has_prefix {
+            tokens.metrics.field
+        } else {
+            tokens.metrics.gap
+        };
+        let pr = if self.bare { 0. } else { tokens.metrics.gap };
+        let height = if self.inline_name {
+            f32::from(window.line_height())
+        } else if self.bare {
+            (tokens.typography.body * 1.35).ceil()
+        } else {
+            tokens.metrics.field
+        };
+        let resting_with_unit = !editing && !self.value.is_empty() && self.unit.is_some();
+
+        let mut root = div()
             .relative()
             .w_full()
+            .h(px(height))
+            .pl(px(pl))
+            .pr(px(pr))
+            .flex()
+            .items_center()
             .filter(filters)
             .opacity(alpha)
-            .when(self.unit.is_some(), |row| row.flex().items_center())
-            .children(self.prefix.as_ref().map(|p| p.element(&tokens, window)))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .when(has_prefix, |d| d.pl(px(tokens.metrics.field)))
-                    .child(self.inner.clone()),
-            )
-            .children(self.unit.clone().map(|unit| {
-                let gap = unit_gap(&unit, tokens.space.hair);
-                div().flex_none().ml(px(gap)).child(unit)
-            }))
+            .text_color(rgb(ink))
+            .text_size(px(tokens.typography.body))
+            .font_family(pm_design::TEXT_FONT)
+            .when(numeric, |d| d.font_features(crate::kit::tabular()))
+            .when(!self.bare && !self.segment, |d| {
+                let over = crate::kit::ink(tokens.colors.text, tokens.translucency.selected);
+                d.rounded(px(tokens.metrics.inner_radius))
+                    .bg(rgb(tokens.colors.field))
+                    .shadow(if editing {
+                        crate::kit::editing_edge(&tokens)
+                    } else {
+                        crate::kit::well_edge(&tokens)
+                    })
+                    .when(!editing, |d| d.hover_style(move |s| s.bg(over)))
+            })
+            .children(self.prefix.as_ref().map(|p| p.element(&tokens, window)));
+
+        if resting_with_unit {
+            let unit = self.unit.clone().unwrap_or_default();
+            let gap = unit_gap(&unit, tokens.space.xs);
+            root = root
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .w_full()
+                        .h_full()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .whitespace_nowrap()
+                                .truncate()
+                                .child(self.value.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .ml(px(gap))
+                                .text_color(rgb(tokens.colors.muted))
+                                .child(unit),
+                        ),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .opacity(0.)
+                        .child(self.inner.clone()),
+                );
+        } else {
+            root = root
+                .child(div().flex_1().min_w_0().h_full().child(self.inner.clone()))
+                .children(self.unit.clone().map(|unit| {
+                    let gap = unit_gap(&unit, tokens.space.xs);
+                    div()
+                        .flex_none()
+                        .ml(px(gap))
+                        .text_color(rgb(tokens.colors.muted))
+                        .child(unit)
+                }));
+        }
+        root.into_any_element()
     }
 }

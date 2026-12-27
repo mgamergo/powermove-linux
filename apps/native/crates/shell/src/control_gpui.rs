@@ -99,7 +99,12 @@ impl ControlCore {
     /// their fixed metric.
     pub fn measure(&self, t: &Tokens) -> (f32, f32) {
         let m = &t.metrics;
-        let height = if self.spec.well { m.field } else { m.control };
+        let height = match self.spec.kind {
+            Kind::Switch => 20.,
+            Kind::Checkbox | Kind::Radio => 16.,
+            _ if self.spec.well => m.field,
+            _ => m.control,
+        };
         let width = match self.spec.kind {
             Kind::Popup | Kind::PopupTrigger => {
                 if self.spec.inline {
@@ -305,6 +310,10 @@ impl ControlCore {
     /// The pop-up row the keyboard sits on, for the menu's highlight.
     pub fn highlight(&self) -> Option<usize> {
         self.highlight
+    }
+
+    pub(crate) fn set_highlight(&mut self, index: Option<usize>) {
+        self.highlight = index;
     }
 
     /// A row the keyboard can sit on: not a section header, not disabled.
@@ -534,6 +543,11 @@ pub struct GpuiControl {
     sender: async_channel::Sender<Value>,
     receiver: async_channel::Receiver<Value>,
     focus: FocusHandle,
+    display: Option<String>,
+    row_source: Option<Rc<dyn Fn() -> Vec<Value>>>,
+    fill_width: bool,
+    popup_width: Option<f32>,
+    popup_minimum: Option<f32>,
     /// The slider's frame in window coordinates, recorded at paint.
     track: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// An open pop-up's bezel in window coordinates, recorded at paint:
@@ -556,6 +570,11 @@ impl GpuiControl {
             sender: handle.sender,
             receiver: handle.receiver,
             focus: cx.focus_handle().tab_stop(true),
+            display: None,
+            row_source: None,
+            fill_width: false,
+            popup_width: None,
+            popup_minimum: None,
             track: Rc::default(),
             popup_bezel: Rc::default(),
         }
@@ -604,6 +623,28 @@ impl GpuiControl {
         cx.notify();
     }
 
+    pub(crate) fn set_display(&mut self, display: Option<String>) {
+        self.display = display;
+    }
+
+    pub(crate) fn set_row_source(&mut self, source: Option<Rc<dyn Fn() -> Vec<Value>>>) {
+        self.row_source = source;
+    }
+
+    pub(crate) fn set_fill_width(&mut self, fill: bool) {
+        self.fill_width = fill;
+    }
+
+    pub(crate) fn set_popup_width(&mut self, width: Option<f32>, minimum: Option<f32>) {
+        self.popup_width = width;
+        self.popup_minimum = minimum;
+    }
+
+    pub(crate) fn set_text_value(&mut self, text: String, cx: &mut Context<Self>) {
+        self.core.spec.value = Value::String(text);
+        cx.notify();
+    }
+
     pub fn measure(&self) -> (f32, f32) {
         self.core.measure(&self.tokens)
     }
@@ -635,6 +676,15 @@ impl GpuiControl {
     // what tests drive without injecting input events. --
 
     pub fn press(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.core.spec.kind, Kind::Popup)
+            && !self.core.is_open()
+            && let Some(source) = &self.row_source
+        {
+            let rows = source();
+            if !rows.is_empty() {
+                self.core.spec.options = rows;
+            }
+        }
         let events = self.core.press();
         self.dispatch(events, cx);
     }
@@ -689,6 +739,13 @@ impl GpuiControl {
         cx.notify();
     }
 
+    fn set_highlight(&mut self, index: Option<usize>, cx: &mut Context<Self>) {
+        if self.core.highlight() != index {
+            self.core.set_highlight(index);
+            cx.notify();
+        }
+    }
+
     fn on_key(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let events = self
             .core
@@ -713,9 +770,14 @@ impl Render for GpuiControl {
         self.motion.frame(window);
         let mut kit = Kit::new(&self.tokens, &self.motion, Self::motion_of, window, cx);
         kit.native_style = self.style.clone();
+        let kind = self.spec().kind;
         let (width, height) = self.measure();
-        let content = match self.spec().kind {
-            Kind::Push | Kind::PopupTrigger => self.push(&kit, cx).into_any_element(),
+        let stretch = self.fill_width
+            || (self.spec().well && matches!(kind, Kind::Popup | Kind::PopupTrigger))
+            || kind == Kind::Search;
+        let content = match kind {
+            Kind::Push => self.push(&kit, cx).into_any_element(),
+            Kind::PopupTrigger => self.popup_trigger(&kit, cx).into_any_element(),
             Kind::Popup => self.popup(&kit, window, cx).into_any_element(),
             Kind::Checkbox | Kind::Radio => self.check(&kit, cx).into_any_element(),
             Kind::Switch => self.switch(&kit, cx).into_any_element(),
@@ -724,13 +786,23 @@ impl Render for GpuiControl {
             Kind::Search | Kind::Text => self.field(&kit, window, cx).into_any_element(),
             Kind::Well => self.well(cx).into_any_element(),
         };
-        div()
+        let mut root = div()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
-            .flex_none()
-            .w(px(width))
-            .h(px(height))
-            .when(!self.core.enabled, |d| d.opacity(0.45))
+            .h(px(height));
+        if let Some(fixed) = self.popup_width {
+            root = root.flex_none().w(px(fixed));
+        } else if stretch {
+            root = root.w_full().min_w_0();
+        } else if matches!(
+            kind,
+            Kind::Push | Kind::PopupTrigger | Kind::Popup | Kind::Segmented
+        ) {
+            root = root.flex_none().w(px(self.natural_width(window)));
+        } else {
+            root = root.flex_none().w(px(width));
+        }
+        root.when(!self.core.enabled && kind != Kind::Push, |d| d.opacity(0.45))
             .when(self.style.as_ref().is_some_and(|s| s.hidden), |d| d.hidden())
             .child(content)
     }
@@ -741,50 +813,290 @@ impl GpuiControl {
         &mut self.motion
     }
 
+    fn text_width(&self, text: &str, size: f32, weight: FontWeight, window: &Window) -> f32 {
+        if text.is_empty() {
+            return 0.;
+        }
+        let style = window.text_style();
+        let font = Font {
+            family: pm_design::TEXT_FONT.into(),
+            weight,
+            ..style.font()
+        };
+        let run = TextRun {
+            len: text.len(),
+            font,
+            color: style.color,
+            ..Default::default()
+        };
+        f32::from(
+            window
+                .text_system()
+                .shape_line(text.to_owned().into(), px(size), &[run])
+                .width,
+        )
+        .ceil()
+    }
+
+    fn natural_width(&self, window: &Window) -> f32 {
+        let t = &self.tokens;
+        let m = &t.metrics;
+        match self.spec().kind {
+            Kind::Popup | Kind::PopupTrigger => {
+                let title = self.popup_display_title();
+                let (pl, pr, gap) = if self.spec().well {
+                    (m.gap, t.space.sm, t.space.sm)
+                } else if self.spec().inline || self.spec().quiet {
+                    (t.space.sm, t.space.sm, t.space.xs)
+                } else {
+                    (t.space.lg, t.space.md, t.space.md)
+                };
+                let text_w = self.text_width(
+                    &title,
+                    t.typography.body,
+                    FontWeight(t.typography.regular_weight),
+                    window,
+                );
+                (text_w + pl + pr + gap + m.symbol_inline + 2.)
+                    .max(self.popup_minimum.unwrap_or(m.hit))
+            }
+            Kind::Push => {
+                let pad_x = if self.spec().inline || self.spec().quiet {
+                    t.space.md
+                } else {
+                    t.space.lg
+                };
+                let text_w = self.text_width(
+                    &self.spec().label,
+                    t.typography.label,
+                    FontWeight(t.typography.medium_weight),
+                    window,
+                );
+                let icon_w = if self.spec().symbol.is_some() {
+                    m.symbol_inline + t.space.xs
+                } else {
+                    0.
+                };
+                (text_w + 2. * pad_x + icon_w + 2.).max(m.hit)
+            }
+            Kind::Segmented => {
+                let well = self.spec().well;
+                let pad_label = if well { t.space.md } else { t.space.lg };
+                let count = self.spec().options.len();
+                let items_w: f32 = self
+                    .spec()
+                    .options
+                    .iter()
+                    .map(|seg| {
+                        let sym = seg
+                            .get("symbol")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty());
+                        if sym.is_some() {
+                            m.symbol_inline + 2. * t.space.md
+                        } else {
+                            let label = seg
+                                .get("label")
+                                .and_then(Value::as_str)
+                                .or_else(|| seg.as_str())
+                                .unwrap_or("");
+                            self.text_width(
+                                label,
+                                t.typography.label,
+                                FontWeight(t.typography.medium_weight),
+                                window,
+                            ) + 2. * pad_label
+                        }
+                    })
+                    .sum();
+                let gaps = count.saturating_sub(1) as f32 * t.space.hair;
+                (items_w + gaps + 2. * t.space.hair + 2.).max(m.hit)
+            }
+            _ => self.measure().0,
+        }
+    }
+
+    fn popup_display_title(&self) -> String {
+        let title = self
+            .display
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.core.popup_title());
+        if title.is_empty() {
+            self.spec().label.clone()
+        } else {
+            title
+        }
+    }
+
     fn push(&mut self, kit: &Kit, cx: &mut Context<Self>) -> Stateful<Div> {
-        let trigger = matches!(self.spec().kind, Kind::PopupTrigger);
+        let t = &self.tokens;
+        let id = format!("control.{}", self.spec().identifier);
+        if !self.core.enabled {
+            let mut d = div()
+                .id(id)
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .gap(px(t.space.xs))
+                .h_full()
+                .px(px(if self.spec().inline || self.spec().quiet {
+                    t.space.md
+                } else {
+                    t.space.lg
+                }))
+                .rounded(px(t.metrics.control_radius))
+                .whitespace_nowrap()
+                .text_role(t, Text::Label)
+                .text_color(rgb(t.colors.faint))
+                .role(Role::Button)
+                .aria_label(self.spec().label.clone())
+                .aria_disabled(true)
+                .when(!(self.spec().inline || self.spec().quiet), |d| {
+                    d.bg(rgb(t.colors.fill)).elevated(t, Elevation::Well)
+                })
+                .children(
+                    self.spec()
+                        .symbol
+                        .as_deref()
+                        .map(|s| kit.symbol(s, t.metrics.symbol_inline, crate::symbol::Weight::Medium, t.colors.faint)),
+                )
+                .child(self.spec().label.clone());
+            if self.fill_width {
+                d = d.w_full();
+            }
+            return d;
+        }
         let kind = if self.spec().destructive {
             Button::Destructive
         } else if self.spec().default || self.spec().tint.is_some() {
             Button::Primary
-        } else if self.spec().inline || self.spec().quiet || trigger {
+        } else if self.spec().inline || self.spec().quiet {
             Button::Quiet
         } else {
             Button::Neutral
         };
         kit.button(
-            format!("control.{}", self.spec().identifier),
+            id,
             self.spec().label.clone(),
             kind,
             self.spec().symbol.as_deref(),
-            trigger.then_some("chevron.up.chevron.down"),
+            None,
         )
+        .h_full()
+        .when(self.fill_width, |d| d.w_full())
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(cx.listener(|this, _, _, cx| this.press(cx)))
+    }
+
+    fn popup_bezel(&self, kit: &Kit, title: String, id: String) -> Stateful<Div> {
+        let t = &self.tokens;
+        let (c, m) = (&t.colors, &t.metrics);
+        let well = self.spec().well;
+        let inline = self.spec().inline;
+        let quiet = self.spec().quiet;
+        let radius = if well {
+            m.inner_radius
+        } else {
+            m.control_radius
+        };
+        let fg = if !self.core.enabled {
+            c.faint
+        } else if quiet {
+            c.secondary
+        } else {
+            c.text
+        };
+        let chevron_color = if !self.core.enabled {
+            c.faint
+        } else {
+            c.secondary
+        };
+        let (pl, pr, gap) = if well {
+            (m.gap, t.space.sm, t.space.sm)
+        } else if inline || quiet {
+            (t.space.sm, t.space.sm, t.space.xs)
+        } else {
+            (t.space.lg, t.space.md, t.space.md)
+        };
+        let k = kit::key(&id);
+        let d = div()
+            .id(id)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(gap))
+            .h_full()
+            .when(self.fill_width || well || self.popup_width.is_some(), |d| d.w_full())
+            .pl(px(pl))
+            .pr(px(pr))
+            .rounded(px(radius))
+            .text_role(t, Text::Body)
+            .text_color(rgb(fg))
+            .role(Role::Button)
+            .aria_label(self.spec().label.clone())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .whitespace_nowrap()
+                    .truncate()
+                    .child(title),
+            )
+            .child(kit.symbol(
+                "chevron.up.chevron.down",
+                m.symbol_inline,
+                crate::symbol::Weight::Medium,
+                chevron_color,
+            ));
+        let d = if well || inline || quiet {
+            let text = c.text;
+            let pressed = t.translucency.pressed;
+            d.when(self.core.enabled, |d| {
+                d.active_style(move |s| s.bg(kit::ink(text, pressed)))
+            })
+        } else if !self.core.enabled {
+            d.bg(rgb(c.fill)).elevated(t, Elevation::Well)
+        } else {
+            let (raised, text, pressed) = (c.raised, c.text, t.translucency.pressed);
+            d.bg(rgb(raised))
+                .elevated(t, Elevation::Raised)
+                .active_style(move |s| s.bg(rgb(pm_design::mix(raised, text, pressed))))
+        };
+        if self.core.enabled {
+            kit.wash(d, k, radius)
+        } else {
+            d
+        }
+    }
+
+    fn popup_trigger(&mut self, kit: &Kit, cx: &mut Context<Self>) -> Stateful<Div> {
+        let id = format!("control.{}", self.spec().identifier);
+        let title = self.popup_display_title();
+        let d = self
+            .popup_bezel(kit, title, id)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        if self.core.enabled {
+            d.on_click(cx.listener(|this, _, _, cx| this.press(cx)))
+        } else {
+            d
+        }
     }
 
     fn popup(&mut self, kit: &Kit, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let t = self.tokens.clone();
-        let title = self.core.popup_title();
+        let title = self.popup_display_title();
         let bezel_bounds = self.popup_bezel.clone();
-        let bezel = kit
-            .button(
-                format!("control.{}", self.spec().identifier),
-                if title.is_empty() {
-                    self.spec().label.clone()
-                } else {
-                    title
-                },
-                if self.spec().inline {
-                    Button::Quiet
-                } else {
-                    Button::Neutral
-                },
-                None,
-                Some("chevron.up.chevron.down"),
-            )
-            .size_full()
+        let id = format!("control.{}", self.spec().identifier);
+        let bezel = self
+            .popup_bezel(kit, title, id)
             .on_prepaint(move |prepaint, _, _| bezel_bounds.set(Some(prepaint.bounds)))
-            .on_click(cx.listener(|this, _, _, cx| this.press(cx)));
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .when(self.core.enabled, |d| {
+                d.on_click(cx.listener(|this, _, _, cx| this.press(cx)))
+            });
         let value = self.spec().value.clone();
         let selected = preorder_rows(&self.spec().options)
             .iter()
@@ -794,62 +1106,97 @@ impl GpuiControl {
         let menu_rows = self.popup_entries(kit, &entries, selected, &mut preorder, cx);
         let open = self.core.is_open();
         let bezel_bounds = self.popup_bezel.clone();
+        let menu_min_w = bezel_bounds
+            .get()
+            .map_or(160., |b| f32::from(b.size.width).max(160.));
         let max_height = (window.viewport_size().height - px(t.metrics.menu_row + t.space.sm))
             .max(px(t.metrics.menu_row));
-        div().relative().size_full().child(bezel).when(open, |d| {
-            d.child(
-                div()
-                    .id(format!("control.{}.menu", self.spec().identifier))
-                    .absolute()
-                    .left(px(0.))
-                    .top_full()
-                    .pt(px(t.space.xs))
-                    .child(deferred(
-                        anchored().snap_to_window().child(
-                            kit.menu()
-                                .id(format!("control.{}.menu.surface", self.spec().identifier))
-                                .max_h(max_height)
-                                .overflow_y_scroll()
-                                .on_mouse_down_out(cx.listener(
-                                    move |this, event: &MouseDownEvent, _, cx| {
-                                        if bezel_bounds
-                                            .get()
-                                            .is_none_or(|bounds| !bounds.contains(&event.position))
-                                        {
-                                            this.dismiss(cx);
-                                        }
-                                    },
-                                ))
-                                .children(menu_rows),
+        div()
+            .relative()
+            .h_full()
+            .when(self.fill_width || self.spec().well || self.popup_width.is_some(), |d| d.w_full())
+            .child(bezel)
+            .when(open, |d| {
+                d.child(
+                    div()
+                        .id(format!("control.{}.menu", self.spec().identifier))
+                        .absolute()
+                        .left(px(0.))
+                        .top_full()
+                        .pt(px(t.space.xs))
+                        .child(
+                            deferred(
+                                anchored().snap_to_window().child(
+                                    kit.menu()
+                                        .id(format!(
+                                            "control.{}.menu.surface",
+                                            self.spec().identifier
+                                        ))
+                                        .min_w(px(menu_min_w))
+                                        .max_h(max_height)
+                                        .overflow_y_scroll()
+                                        .on_mouse_down_out(cx.listener(
+                                            move |this, event: &MouseDownEvent, _, cx| {
+                                                if bezel_bounds.get().is_none_or(|bounds| {
+                                                    !bounds.contains(&event.position)
+                                                }) {
+                                                    this.dismiss(cx);
+                                                }
+                                            },
+                                        ))
+                                        .children(menu_rows),
+                                ),
+                            )
+                            .priority(2),
                         ),
-                    )),
-            )
-        })
+                )
+            })
     }
 
     fn check(&mut self, kit: &Kit, cx: &mut Context<Self>) -> Stateful<Div> {
         let round = matches!(self.spec().kind, Kind::Radio);
-        kit.check(
-            format!("control.{}", self.spec().identifier),
-            self.spec().value == json!(true),
-            round,
-        )
-        .aria_label(self.spec().label.clone())
-        .on_click(cx.listener(|this, _, _, cx| this.toggle(cx)))
+        let d = kit
+            .check(
+                format!("control.{}", self.spec().identifier),
+                self.spec().value == json!(true),
+                round,
+            )
+            .aria_label(self.spec().label.clone())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        if self.core.enabled {
+            d.on_click(cx.listener(|this, _, _, cx| this.toggle(cx)))
+        } else {
+            d
+        }
     }
 
     fn switch(&mut self, kit: &Kit, cx: &mut Context<Self>) -> Stateful<Div> {
-        kit.switch(
-            format!("control.{}", self.spec().identifier),
-            self.spec().value == json!(true),
-        )
-        .aria_label(self.spec().label.clone())
-        .on_click(cx.listener(|this, _, _, cx| this.toggle(cx)))
+        let d = kit
+            .switch(
+                format!("control.{}", self.spec().identifier),
+                self.spec().value == json!(true),
+            )
+            .aria_label(self.spec().label.clone())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        if self.core.enabled {
+            d.on_click(cx.listener(|this, _, _, cx| this.toggle(cx)))
+        } else {
+            d
+        }
     }
 
     fn segmented(&mut self, kit: &Kit, cx: &mut Context<Self>) -> Stateful<Div> {
         let t = self.tokens.clone();
-        let selected = self.spec().value.as_i64().unwrap_or(0);
+        let selected = self.spec().value.as_i64().unwrap_or(-1);
+        let well = self.spec().well;
+        let outer_radius = if well {
+            t.metrics.inner_radius
+        } else {
+            t.metrics.control_radius
+        };
+        let inner_radius = t.radius.nested(outer_radius, t.space.hair);
+        let fill_width = self.fill_width;
+        let enabled = self.core.enabled;
         let segments = self
             .spec()
             .options
@@ -857,49 +1204,81 @@ impl GpuiControl {
             .enumerate()
             .map(|(index, segment)| {
                 let on = index as i64 == selected;
+                let seg_disabled = !enabled
+                    || segment.get("disabled") == Some(&Value::Bool(true));
                 let label = segment
                     .get("label")
                     .and_then(Value::as_str)
                     .or_else(|| segment.as_str())
                     .unwrap_or("")
                     .to_owned();
-                div()
+                let symbol = segment
+                    .get("symbol")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty());
+                let fg = if seg_disabled {
+                    t.colors.faint
+                } else if on {
+                    t.colors.text
+                } else {
+                    t.colors.secondary
+                };
+                let hover_bg = t.colors.hover;
+                let mut item = div()
                     .id(index)
                     .flex()
-                    .flex_none()
                     .items_center()
                     .justify_center()
+                    .when(fill_width, |d| d.flex_1())
+                    .when(!fill_width, |d| d.flex_none())
                     .h_full()
-                    .px(px(t.space.md))
-                    .rounded(px(t.metrics.control_radius - 2.))
+                    .px(px(if symbol.is_some() || well {
+                        t.space.md
+                    } else {
+                        t.space.lg
+                    }))
+                    .rounded(px(inner_radius))
+                    .whitespace_nowrap()
                     .role(Role::RadioButton)
                     .aria_label(label.clone())
+                    .aria_selected(on)
                     .text_role(&t, Text::Label)
-                    .text_color(rgb(if on {
-                        t.colors.text
-                    } else {
-                        t.colors.secondary
-                    }))
-                    .when(on, |d| {
-                        d.bg(rgb(t.colors.raised)).elevated(&t, Elevation::Raised)
+                    .text_color(rgb(fg))
+                    .when(on, |d| d.bg(rgb(t.colors.fill_strong)))
+                    .when(!on && !seg_disabled, |d| {
+                        d.hover_style(move |s| s.bg(rgb(hover_bg)))
                     })
-                    .child(label)
-                    .on_click(cx.listener(move |this, _, _, cx| this.choose_segment(index, cx)))
-                    .into_any_element()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+                if let Some(sym) = symbol {
+                    item = item.child(kit.symbol(
+                        sym,
+                        t.metrics.symbol_inline,
+                        crate::symbol::Weight::Medium,
+                        fg,
+                    ));
+                } else {
+                    item = item.child(label);
+                }
+                if !seg_disabled {
+                    item = item
+                        .on_click(cx.listener(move |this, _, _, cx| this.choose_segment(index, cx)));
+                }
+                item.into_any_element()
             })
             .collect::<Vec<_>>();
-        let _ = kit;
         div()
             .id(format!("control.{}", self.spec().identifier))
             .role(Role::RadioGroup)
             .aria_label(self.spec().label.clone())
             .flex()
-            .flex_none()
             .items_center()
-            .size_full()
-            .p(px(2.))
-            .rounded(px(t.metrics.control_radius))
-            .bg(kit::ink(t.colors.text, t.translucency.hover))
+            .gap(px(t.space.hair))
+            .h_full()
+            .when(fill_width, |d| d.w_full())
+            .when(!fill_width, |d| d.flex_none())
+            .p(px(t.space.hair))
+            .rounded(px(outer_radius))
+            .bg(rgb(t.colors.fill))
             .children(segments)
     }
 
@@ -915,11 +1294,13 @@ impl GpuiControl {
             format!("control.{}", self.spec().identifier),
             fraction as f32,
         )
+        .w_full()
         .aria_label(self.spec().label.clone())
         .child(frame)
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
                 let position = this
                     .core
                     .position_at(this.slider_position(event.position.x));
@@ -957,36 +1338,74 @@ impl GpuiControl {
         } else {
             text
         };
-        let focused = self.focus.is_focused(window);
+        let focused = self.focus.is_focused(window) && self.core.enabled;
+        let shortcut = (self.spec().kind == Kind::Search && empty)
+            .then(|| self.spec().symbol.clone())
+            .flatten();
         let _ = kit;
         div()
             .id(format!("control.{}", self.spec().identifier))
             .role(Role::TextInput)
             .aria_label(self.spec().label.clone())
             .flex()
-            .flex_none()
             .items_center()
+            .gap(px(t.space.sm))
             .size_full()
-            .px(px(t.space.sm))
+            .px(px(t.space.md))
             .rounded(px(t.metrics.control_radius))
-            .bg(kit::ink(t.colors.text, t.translucency.hover))
+            .bg(rgb(t.colors.field))
             .text_role(&t, Text::Body)
-            .text_color(rgb(if empty { t.colors.muted } else { t.colors.text }))
-            .when(focused, |d| {
-                d.shadow(vec![BoxShadow {
-                    color: kit::ink(t.colors.accent, 0.9).into(),
-                    offset: point(px(0.), px(0.)),
-                    blur_radius: px(0.),
-                    spread_radius: px(1.5),
-                    inset: false,
-                }])
+            .text_color(rgb(if empty { t.colors.faint } else { t.colors.text }))
+            .when(!focused, |d| {
+                d.shadow(vec![kit::shadow(
+                    kit::ink(t.colors.hairline, 1.),
+                    0.,
+                    0.,
+                    t.metrics.border,
+                    true,
+                )])
             })
-            .cursor_text()
-            .child(shown)
+            .when(focused, |d| d.shadow(kit::editing_edge(&t)))
+            .when(self.core.enabled, |d| d.cursor_text())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .whitespace_nowrap()
+                            .truncate()
+                            .child(shown),
+                    )
+                    .when(focused && !empty, |d| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .ml(px(1.))
+                                .w(px(1.))
+                                .h(px((t.typography.body * 1.2).round()))
+                                .bg(rgb(t.colors.text)),
+                        )
+                    }),
+            )
+            .children(shortcut.map(|hint| {
+                div()
+                    .flex_none()
+                    .text_role(&t, Text::Caption)
+                    .text_color(rgb(t.colors.faint))
+                    .child(hint)
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
-                    window.focus(&this.focus, cx);
+                    cx.stop_propagation();
+                    if this.core.enabled {
+                        window.focus(&this.focus, cx);
+                    }
                 }),
             )
     }
@@ -1003,6 +1422,8 @@ impl GpuiControl {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let t = self.tokens.clone();
+        let row_radius = t.radius.nested(t.radius.lg, t.space.xs);
+        let hover_bg = t.colors.fill_strong;
         let mut rows = Vec::new();
         for entry in entries {
             let index = *preorder;
@@ -1011,9 +1432,9 @@ impl GpuiControl {
                 rows.push(
                     div()
                         .h(px(t.metrics.border.max(1.)))
-                        .mx(px(t.space.sm))
+                        .mx(px(t.space.md))
                         .my(px(t.space.xs))
-                        .bg(kit::ink(t.colors.text, t.translucency.hover))
+                        .bg(rgb(t.colors.separator))
                         .into_any_element(),
                 );
                 continue;
@@ -1023,6 +1444,9 @@ impl GpuiControl {
             } else if !entry.children.is_empty() || !entry.label.is_empty() {
                 let checked = entry.checked || selected == Some(index);
                 let highlighted = self.core.highlight() == Some(index);
+                let destructive = preorder_rows(&self.spec().options)
+                    .get(index)
+                    .is_some_and(|raw| raw.get("destructive") == Some(&Value::Bool(true)));
                 let row = kit
                     .menu_row(
                         format!("control.{}.row{index}", self.spec().identifier),
@@ -1030,14 +1454,21 @@ impl GpuiControl {
                         Some(checked),
                         entry.shortcut.as_deref(),
                     )
-                    .when(highlighted, |row| {
-                        row.bg(kit::ink(t.colors.text, t.translucency.hover))
-                    })
+                    .rounded(px(row_radius))
+                    .whitespace_nowrap()
+                    .when(destructive, |row| row.text_color(rgb(t.colors.danger)))
+                    .when(highlighted, |row| row.bg(rgb(hover_bg)))
                     .when(!entry.enabled, |row| row.opacity(0.4));
                 if entry.enabled && entry.children.is_empty() {
                     rows.push(
-                        row.on_click(cx.listener(move |this, _, _, cx| this.choose(index, cx)))
-                            .into_any_element(),
+                        row.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                            if *hovered {
+                                this.set_highlight(Some(index), cx);
+                            }
+                        }))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, _, cx| this.choose(index, cx)))
+                        .into_any_element(),
                     );
                 } else {
                     rows.push(row.into_any_element());
@@ -1070,6 +1501,7 @@ impl GpuiControl {
                 inset: true,
             }])
             .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, _, cx| this.press(cx)))
     }
 }

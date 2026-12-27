@@ -1102,9 +1102,13 @@ impl Render for TextInputView {
         } else {
             &self.text
         };
+        let mut font = style.font();
+        if self.kind.number() || self.number.is_some() {
+            font.features = crate::kit::tabular();
+        }
         let run = TextRun {
             len: content.len(),
-            font: style.font(),
+            font,
             color: if placeholder {
                 rgb_to_hsla(rgb(tokens.colors.muted))
             } else {
@@ -1261,6 +1265,9 @@ impl Render for TextInputView {
                             let caret_bottom = position(cursor)
                                 .map_or(px(0.), |p| p.y + line_height - bounds.size.height);
                             bounds.origin.y -= caret_bottom.max(px(0.));
+                        } else {
+                            let y_pad = ((bounds.size.height - line_height) / 2.).max(px(0.));
+                            bounds.origin.y += y_pad;
                         }
                         if focused {
                             if selected.is_empty() {
