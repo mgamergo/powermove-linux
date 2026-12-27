@@ -20,7 +20,6 @@ include!("builtin_playback.rs");
 pub(crate) enum PanelMenuAnswer {
     Index,
     Id,
-    AgentValue,
 }
 
 pub(crate) struct CompilePanelMenu {
@@ -123,6 +122,7 @@ pub struct Host {
     pub settings_sheet_application: bool,
     pub settings_host: crate::seams::settings::LinuxSettingsHost,
     pub panel_menus: BTreeMap<String, CompilePanelMenu>,
+    pub agent_menu: Option<Entity<crate::compile_agent_view::AgentMenuView>>,
     pub native_menu: Option<crate::v4_native::PendingMenu>,
     /// The timeline's open row menu answer while its shell menu is up.
     pub timeline_menu: Option<crate::timeline_surface::Choose>,
@@ -212,6 +212,7 @@ impl Default for Host {
             settings_sheet_application: false,
             settings_host: Default::default(),
             panel_menus: BTreeMap::new(),
+            agent_menu: None,
             native_menu: None,
             timeline_menu: None,
             timeline_place: None,

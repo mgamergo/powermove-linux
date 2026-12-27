@@ -6118,6 +6118,34 @@ impl SurfaceView {
                 element = element.overflow_x_scroll().restrict_scroll_to_axis();
             }
         }
+        #[cfg(target_os = "linux")]
+        if self.prepared.panel.agent_surface {
+            let parent_semantic = node
+                .parent
+                .and_then(|pid| self.prepared.node(pid))
+                .and_then(|p| p.semantic.as_deref());
+            let composer_focused = node.semantic.as_deref() == Some("agent-composer")
+                && self
+                    .prepared
+                    .semantics
+                    .get("agent-composer-text")
+                    .and_then(|id| self.fields.get(id))
+                    .is_some_and(|field| field.read(cx).is_focused_in(window, cx));
+            let send_ready = parent_semantic == Some("agent-send")
+                && node
+                    .parent
+                    .and_then(|pid| self.prepared.node(pid))
+                    .is_some_and(|p| !p.disabled);
+            element = crate::compile_agent_view::decorate_agent_node(
+                element,
+                &self.table.tokens,
+                node.semantic.as_deref(),
+                parent_semantic,
+                node.symbol.as_deref(),
+                composer_focused,
+                send_ready,
+            );
+        }
         if self.prepared.panel.agent_surface && node.semantic.as_deref() == Some("agent-composer") {
             let measured = self.agent_composer_height.clone();
             element = element.child(canvas(
@@ -7982,7 +8010,8 @@ impl SurfaceView {
         if let Some(symbol) = &node.symbol {
             // The glyph takes the colour the panel declared (an active toggle's
             // accent, a keyframe state); disabled is always `muted`.
-            let ink = if node.disabled {
+            #[allow(unused_mut)]
+            let mut ink = if node.disabled {
                 t.colors.muted
             } else {
                 let own = node.style.text.color.map_or(t.colors.secondary, ink_of);
@@ -7990,6 +8019,20 @@ impl SurfaceView {
                 let lit = self.pill_ink.borrow().get(&node.id).copied().unwrap_or(0.);
                 pm_design::color::mix(own, t.colors.text, lit)
             };
+            #[cfg(target_os = "linux")]
+            if self.prepared.panel.agent_surface {
+                let parent_node = node.parent.and_then(|pid| self.prepared.node(pid));
+                let parent_semantic = parent_node.and_then(|p| p.semantic.as_deref());
+                let send_ready = parent_node.is_some_and(|p| !p.disabled);
+                if let Some(override_ink) = crate::compile_agent_view::agent_symbol_ink(
+                    t,
+                    symbol,
+                    parent_semantic,
+                    send_ready,
+                ) {
+                    ink = override_ink;
+                }
+            }
             // A chevron whose menu is open turns to point up, on a spring
             // a second press interrupts.
             let degrees = node.turn.or(node.disclose).map_or(0., |up| {

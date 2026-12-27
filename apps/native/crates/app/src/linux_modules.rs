@@ -4,6 +4,8 @@ mod application_panels;
 mod compile_agent_clients;
 #[path = "linux_compile/agent_ops.rs"]
 mod compile_agent_ops;
+#[path = "linux_compile/agent_view.rs"]
+mod compile_agent_view;
 #[path = "linux_compile/agents.rs"]
 mod compile_agents;
 #[path = "linux_compile/canvas_text.rs"]

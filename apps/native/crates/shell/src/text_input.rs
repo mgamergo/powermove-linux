@@ -203,7 +203,7 @@ impl TextInputView {
             measured_width: Rc::default(),
             wrapped_lines: 1,
             min_lines: 1,
-            max_lines: 6,
+            max_lines: if kind == TextInputKind::Composer { 8 } else { 6 },
             diagnostic: None,
             layout: Rc::default(),
         }
@@ -1192,7 +1192,18 @@ impl Render for TextInputView {
         self.editing = focused;
         let tokens = &self.tokens;
         let multiline = self.kind.multiline();
-        let placeholder = self.text.is_empty() && !focused;
+        let composer = self.kind == TextInputKind::Composer;
+        let font_px = if composer {
+            tokens.typography.reading
+        } else {
+            tokens.typography.body
+        };
+        let line_mult = if composer {
+            tokens.typography.reading_leading
+        } else {
+            1.3
+        };
+        let placeholder = self.text.is_empty() && (!focused || composer);
         let masked;
         let content = if placeholder {
             &self.placeholder
@@ -1210,7 +1221,11 @@ impl Render for TextInputView {
             len: content.len(),
             font,
             color: if placeholder {
-                rgb_to_hsla(rgb(tokens.colors.muted))
+                rgb_to_hsla(rgb(if composer {
+                    tokens.colors.faint
+                } else {
+                    tokens.colors.muted
+                }))
             } else {
                 style.color
             },
@@ -1222,7 +1237,7 @@ impl Render for TextInputView {
             .text_system()
             .shape_text(
                 content.to_owned(),
-                px(tokens.typography.body),
+                px(font_px),
                 &[run],
                 wrap_width,
                 (!multiline).then_some(1),
@@ -1233,7 +1248,7 @@ impl Render for TextInputView {
             self.wrapped_lines = visual_lines;
             cx.notify();
         }
-        let line_height = px(tokens.typography.body * 1.3);
+        let line_height = px(font_px * line_mult);
         let center_single_line = self.center_single_line;
         let line_count = self.line_count();
         let selected = self.selection();
@@ -1266,7 +1281,7 @@ impl Render for TextInputView {
                 } else {
                     tokens.space.xs * 2.
                 };
-                e.h(px((lines * tokens.typography.body * 1.3 + extra)
+                e.h(px((lines * font_px * line_mult + extra)
                     .max(tokens.metrics.field)))
             })
             .when(self.fill, |e| {
@@ -1378,7 +1393,14 @@ impl Render for TextInputView {
                             bounds.origin.y -= caret_bottom.max(px(0.));
                         }
                         if focused {
-                            if selected.is_empty() {
+                            if placeholder {
+                                let shade = Bounds::new(
+                                    bounds.origin + point(px(0.), px(2.)),
+                                    size(px(1.), (line_height - px(4.)).max(px(1.))),
+                                );
+                                window
+                                    .paint_quad(PaintQuad::new(shade).background(rgb(accent)));
+                            } else if selected.is_empty() {
                                 if let Some(caret) = position(cursor) {
                                     let shade = Bounds::new(
                                         bounds.origin + point(caret.x, caret.y + px(2.)),
