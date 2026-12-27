@@ -130,6 +130,7 @@ pub struct TextInputView {
     drag: Option<NumberDrag>,
     pub tokens: pm_design::Tokens,
     fill: bool,
+    center_single_line: bool,
     saved: Zeroizing<String>,
     anchor: usize,
     cursor: usize,
@@ -188,6 +189,7 @@ impl TextInputView {
             drag: None,
             tokens,
             fill: false,
+            center_single_line: false,
             anchor: len,
             cursor: len,
             marked: None,
@@ -239,6 +241,14 @@ impl TextInputView {
     /// paint their own well; multiline document fields set this themselves.
     pub fn set_fill(&mut self, fill: bool) {
         self.fill = fill;
+    }
+
+    pub fn set_center_single_line(&mut self, center: bool) {
+        self.center_single_line = center;
+    }
+
+    pub fn is_single_line(&self) -> bool {
+        self.min_lines <= 1 && self.line_count() <= 1 && self.wrapped_lines <= 1
     }
 
     pub fn set_placeholder(&mut self, placeholder: &str) {
@@ -1224,6 +1234,8 @@ impl Render for TextInputView {
             cx.notify();
         }
         let line_height = px(tokens.typography.body * 1.3);
+        let center_single_line = self.center_single_line;
+        let line_count = self.line_count();
         let selected = self.selection();
         let cursor = self.cursor;
         let accent = tokens.colors.focus;
@@ -1249,8 +1261,12 @@ impl Render for TextInputView {
                     .line_count()
                     .max(self.wrapped_lines)
                     .clamp(self.min_lines, self.max_lines) as f32;
-                e.h(px((lines * tokens.typography.body * 1.3
-                    + tokens.space.xs * 2.)
+                let extra = if self.center_single_line && lines > 1. {
+                    0.
+                } else {
+                    tokens.space.xs * 2.
+                };
+                e.h(px((lines * tokens.typography.body * 1.3 + extra)
                     .max(tokens.metrics.field)))
             })
             .when(self.fill, |e| {
@@ -1351,13 +1367,15 @@ impl Render for TextInputView {
                             px(0.)
                         };
                         bounds.origin.x -= offset;
-                        if multiline {
+                        if !multiline
+                            || (center_single_line && visual_lines <= 1 && line_count <= 1)
+                        {
+                            let y_pad = ((bounds.size.height - line_height) / 2.).max(px(0.));
+                            bounds.origin.y += y_pad;
+                        } else {
                             let caret_bottom = position(cursor)
                                 .map_or(px(0.), |p| p.y + line_height - bounds.size.height);
                             bounds.origin.y -= caret_bottom.max(px(0.));
-                        } else {
-                            let y_pad = ((bounds.size.height - line_height) / 2.).max(px(0.));
-                            bounds.origin.y += y_pad;
                         }
                         if focused {
                             if selected.is_empty() {

@@ -100,9 +100,45 @@ pub struct TextField {
     bare: bool,
     segment: bool,
     inline_name: bool,
+    filled: bool,
     ink: Option<u32>,
     padding: Option<Edges<Pixels>>,
+    width: std::rc::Rc<std::cell::Cell<f32>>,
     _subscription: Subscription,
+    _multiline_observer: Option<Subscription>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RestingFit {
+    Full,
+    HideUnit,
+    ValueOnly,
+}
+
+/// Priority when a resting numeric field is narrower than its content:
+/// drop the unit first, then the leading icon/letter, and only then let the
+/// number truncate with an ellipsis.
+fn fit_resting_number(
+    available: f32,
+    value_w: f32,
+    unit_w: f32,
+    prefix_w: f32,
+    pad_left: f32,
+    pad_right: f32,
+) -> RestingFit {
+    if available <= 0. {
+        return RestingFit::Full;
+    }
+    let lead = if prefix_w > 0. { prefix_w } else { pad_left };
+    let val = value_w.ceil() + 2.;
+    let unit = if unit_w > 0. { unit_w.ceil() + 1. } else { 0. };
+    if lead + val + unit + pad_right <= available {
+        return RestingFit::Full;
+    }
+    if unit_w > 0. && lead + val + pad_right <= available {
+        return RestingFit::HideUnit;
+    }
+    RestingFit::ValueOnly
 }
 
 #[derive(Clone, Copy)]
@@ -158,6 +194,8 @@ impl TextField {
             }
             cx.emit(outgoing);
         });
+        let multiline_observer = (kind == TextKind::Multiline)
+            .then(|| cx.observe(&inner, |_, _, cx| cx.notify()));
         Self {
             inner,
             kind,
@@ -180,15 +218,18 @@ impl TextField {
             bare: false,
             segment: false,
             inline_name: false,
+            filled: false,
             ink: None,
             padding: None,
+            width: std::rc::Rc::default(),
             _subscription: subscription,
+            _multiline_observer: multiline_observer,
         }
     }
 
     pub fn code_editor(&mut self, family: &str) {
         self.set_code(family);
-        self.pending_fill = Some(true);
+        self.set_fill(true);
     }
 
     pub fn set_code(&mut self, _family: &str) {}
@@ -198,6 +239,7 @@ impl TextField {
     }
 
     pub fn set_fill(&mut self, fill: bool) {
+        self.filled = fill;
         self.pending_fill = Some(fill);
     }
 
@@ -439,23 +481,50 @@ impl Render for TextField {
         let ink = self.ink.unwrap_or(tokens.colors.text);
 
         if multiline {
-            let pad = self.padding.unwrap_or_else(|| {
-                if self.kind == TextKind::Composer {
-                    Edges {
-                        top: px(tokens.metrics.text_padding),
-                        right: px(tokens.metrics.text_padding),
-                        bottom: px(tokens.space.xs),
-                        left: px(tokens.metrics.text_padding),
-                    }
+            let center_well = self.kind == TextKind::Multiline
+                && !self.filled
+                && !self.bare
+                && self
+                    .padding
+                    .is_none_or(|p| f32::from(p.top) == 0. && f32::from(p.bottom) == 0.);
+            self.inner
+                .update(cx, |input, _| input.set_center_single_line(center_well));
+            let single_line = center_well && self.inner.read(cx).is_single_line();
+            let pad = if center_well {
+                let lr = self.padding.map_or(
+                    (px(tokens.metrics.gap), px(tokens.metrics.gap)),
+                    |p| (p.left, p.right),
+                );
+                let tb = if single_line {
+                    px(0.)
                 } else {
-                    Edges {
-                        top: px(tokens.space.xs),
-                        right: px(tokens.metrics.gap),
-                        bottom: px(tokens.space.xs),
-                        left: px(tokens.metrics.gap),
-                    }
+                    px(tokens.space.xs)
+                };
+                Edges {
+                    top: tb,
+                    right: lr.1,
+                    bottom: tb,
+                    left: lr.0,
                 }
-            });
+            } else {
+                self.padding.unwrap_or_else(|| {
+                    if self.kind == TextKind::Composer {
+                        Edges {
+                            top: px(tokens.metrics.text_padding),
+                            right: px(tokens.metrics.text_padding),
+                            bottom: px(tokens.space.xs),
+                            left: px(tokens.metrics.text_padding),
+                        }
+                    } else {
+                        Edges {
+                            top: px(tokens.space.xs),
+                            right: px(tokens.metrics.gap),
+                            bottom: px(tokens.space.xs),
+                            left: px(tokens.metrics.gap),
+                        }
+                    }
+                })
+            };
             return div()
                 .relative()
                 .w_full()
@@ -483,14 +552,65 @@ impl Render for TextField {
                 .into_any_element();
         }
 
+        let resting_number = !editing && numeric && !self.value.is_empty();
+        let resting_with_unit = !editing && !self.value.is_empty() && self.unit.is_some();
+        let pad_left_plain = if self.bare { 0. } else { tokens.metrics.gap };
+        let pad_right_full = if self.bare { 0. } else { tokens.metrics.gap };
+        let fit = if resting_number {
+            let measure = |text: &str| -> f32 {
+                let style = window.text_style();
+                let mut font = style.font();
+                font.family = pm_design::TEXT_FONT.into();
+                font.features = crate::kit::tabular();
+                let run = TextRun {
+                    len: text.len(),
+                    font,
+                    color: style.color,
+                    ..Default::default()
+                };
+                f32::from(
+                    window
+                        .text_system()
+                        .shape_line(
+                            text.to_owned().into(),
+                            px(tokens.typography.body),
+                            &[run],
+                        )
+                        .width,
+                )
+            };
+            let value_w = measure(&self.value);
+            let unit_w = self.unit.as_deref().map_or(0., |u| {
+                unit_gap(u, tokens.space.xs) + measure(u)
+            });
+            let prefix_w = if has_prefix { tokens.metrics.field } else { 0. };
+            fit_resting_number(
+                self.width.get(),
+                value_w,
+                unit_w,
+                prefix_w,
+                pad_left_plain,
+                pad_right_full,
+            )
+        } else {
+            RestingFit::Full
+        };
+        let show_prefix = has_prefix && fit != RestingFit::ValueOnly;
+        let show_unit = self.unit.is_some() && fit == RestingFit::Full;
         let pl = if self.bare {
             0.
-        } else if has_prefix {
+        } else if show_prefix {
             tokens.metrics.field
         } else {
             tokens.metrics.gap
         };
-        let pr = if self.bare { 0. } else { tokens.metrics.gap };
+        let pr = if self.bare {
+            0.
+        } else if resting_number && fit == RestingFit::ValueOnly {
+            tokens.space.xs
+        } else {
+            tokens.metrics.gap
+        };
         let height = if self.inline_name {
             f32::from(window.line_height())
         } else if self.bare {
@@ -498,7 +618,6 @@ impl Render for TextField {
         } else {
             tokens.metrics.field
         };
-        let resting_with_unit = !editing && !self.value.is_empty() && self.unit.is_some();
 
         let mut root = div()
             .relative()
@@ -525,41 +644,64 @@ impl Render for TextField {
                     })
                     .when(!editing, |d| d.hover_style(move |s| s.bg(over)))
             })
-            .children(self.prefix.as_ref().map(|p| p.element(&tokens, window)));
+            .children(
+                self.prefix
+                    .as_ref()
+                    .filter(|_| show_prefix)
+                    .map(|p| p.element(&tokens, window)),
+            );
 
-        if resting_with_unit {
-            let unit = self.unit.clone().unwrap_or_default();
-            let gap = unit_gap(&unit, tokens.space.xs);
-            root = root
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .w_full()
-                        .h_full()
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .min_w_0()
-                                .whitespace_nowrap()
-                                .truncate()
-                                .child(self.value.clone()),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
-                                .ml(px(gap))
-                                .text_color(rgb(tokens.colors.muted))
-                                .child(unit),
-                        ),
+        if numeric {
+            let width_cell = self.width.clone();
+            let entity = cx.entity().downgrade();
+            root = root.child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, (), _, cx| {
+                        let w = f32::from(bounds.size.width);
+                        if (width_cell.get() - w).abs() > 0.5 {
+                            width_cell.set(w);
+                            let _ = entity.update(cx, |_, cx| cx.notify());
+                        }
+                    },
                 )
+                .absolute()
+                .inset_0(),
+            );
+        }
+
+        if resting_number || resting_with_unit {
+            let mut row = div()
+                .flex()
+                .items_center()
+                .w_full()
+                .h_full()
+                .overflow_hidden()
                 .child(
                     div()
-                        .absolute()
-                        .inset_0()
-                        .opacity(0.)
-                        .child(self.inner.clone()),
+                        .when(!show_unit, |d| d.flex_1())
+                        .min_w_0()
+                        .whitespace_nowrap()
+                        .truncate()
+                        .child(self.value.clone()),
                 );
+            if show_unit && let Some(unit) = self.unit.clone() {
+                let gap = unit_gap(&unit, tokens.space.xs);
+                row = row.child(
+                    div()
+                        .flex_none()
+                        .ml(px(gap))
+                        .text_color(rgb(tokens.colors.muted))
+                        .child(unit),
+                );
+            }
+            root = root.child(row).child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .opacity(0.)
+                    .child(self.inner.clone()),
+            );
         } else {
             root = root
                 .child(div().flex_1().min_w_0().h_full().child(self.inner.clone()))
@@ -573,5 +715,30 @@ impl Render for TextField {
                 }));
         }
         root.into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn resting_number_hides_unit_then_prefix_before_ellipsizing() {
+        // Scale "100%" with 24px prefix, 22px value, 12px unit, 8px right pad:
+        // full needs 66px, without unit needs 54px, value only needs 38px.
+        assert_eq!(fit_resting_number(80., 22., 12., 24., 8., 8.), RestingFit::Full);
+        assert_eq!(fit_resting_number(62., 22., 12., 24., 8., 8.), RestingFit::HideUnit);
+        assert_eq!(fit_resting_number(48., 22., 12., 24., 8., 8.), RestingFit::ValueOnly);
+
+        // Position Y "360" with keyframe (no unit): full needs 54px; at 45px drops prefix "Y".
+        assert_eq!(fit_resting_number(65., 22., 0., 24., 8., 8.), RestingFit::Full);
+        assert_eq!(fit_resting_number(45., 22., 0., 24., 8., 8.), RestingFit::ValueOnly);
+
+        // Long value "-1234.56" (56px): drops both unit and prefix so truncate() ellipsizes.
+        assert_eq!(fit_resting_number(60., 56., 12., 24., 8., 8.), RestingFit::ValueOnly);
+
+        // Tight decimal "42.72" (32px): at 65px drops prefix rather than keeping icon and clipping digits.
+        assert_eq!(fit_resting_number(65., 32., 0., 24., 8., 8.), RestingFit::ValueOnly);
+        assert_eq!(fit_resting_number(70., 32., 0., 24., 8., 8.), RestingFit::Full);
     }
 }

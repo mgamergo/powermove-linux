@@ -664,7 +664,6 @@ export function EasingPanel({ model, bindings }: EasingProps) {
                 style={{
                   display: "flex",
                   flexDirection: "column",
-                  alignItems: "center",
                   minWidth: t("metrics.hit"),
                   minHeight: t("metrics.hit"),
                   padding: t("space.xs"),
@@ -683,7 +682,7 @@ export function EasingPanel({ model, bindings }: EasingProps) {
                   id={`easing:thumb:${p.id}`}
                   label={p.name}
                   value={p.curve}
-                  style={{ height: t("metrics.control"), width: "100%" }}
+                  style={{ height: t("metrics.control") }}
                 />
                 <text
                   style={{
@@ -697,7 +696,6 @@ export function EasingPanel({ model, bindings }: EasingProps) {
                     whiteSpace: "nowrap",
                     textOverflow: "ellipsis",
                     textAlign: "center",
-                    width: "100%",
                   }}
                 >
                   {p.name}

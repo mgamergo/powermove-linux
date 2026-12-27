@@ -1032,6 +1032,7 @@ function SummaryView({
                     style={{
                       color: t(muted ? "colors.muted" : `colors.${ink}`),
                       fontSize: t("typography.caption"),
+                      lineHeight: t("metrics.field"),
                       fontVariantNumeric: "tabular-nums",
                       whiteSpace: "nowrap",
                       flexShrink: 0,
