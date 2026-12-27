@@ -1375,8 +1375,8 @@ impl Controller {
         for panel in pm_builtins::BUILTIN_PANELS.iter() {
             let id = panel.id.as_str();
             let shown = match id {
-                "export" => self.builtins.export_modal.is_some(),
                 "settings" => self.builtins.settings_modal.is_some(),
+                "export" => self.builtins.export_modal.is_some(),
                 _ => open.contains(&id),
             };
             if shown && (runtime.is_parked(id) || !self.builtins.mounts.contains(id)) {
@@ -1398,13 +1398,13 @@ impl Controller {
                     };
                     let _ = this.update(cx, |v, cx| {
                         v.builtins.parking.remove(&panel);
-                        let reopened = match panel.as_str() {
-                            "export" => v.builtins.export_modal.is_some(),
+                        let still_shown = match panel.as_str() {
                             "settings" => v.builtins.settings_modal.is_some(),
+                            "export" => v.builtins.export_modal.is_some(),
                             _ => v.builtins.open.contains(&panel),
                         };
-                        if parked && reopened {
-                            v.start_builtin(&panel, panel == "export" || panel == "settings", cx);
+                        if parked && still_shown {
+                            v.start_builtin(&panel, false, cx);
                         }
                     });
                 })
@@ -1615,9 +1615,11 @@ impl Controller {
             let mut modal = self.compile_sheet_host.borrow().modal();
             let modal_id = modal.reserve(ModalPlacement::Sheet(owner));
             let fill = tokens.colors.panel;
+            let border = tokens.colors.separator;
             let width = tokens.metrics.sheet_width_wide;
             let height = tokens.metrics.settings_height;
             let radius = tokens.radius.xl;
+            let shadows = pm_shell::kit::shadows(&tokens, pm_design::Elevation::Sheet);
             let view = view.downgrade();
             modal.present(
                 modal_id,
@@ -1628,18 +1630,26 @@ impl Controller {
                     );
                     gpui::div()
                         .size_full()
+                        .bg(gpui::hsla(0., 0., 0., 0.28))
                         .flex()
                         .items_center()
                         .justify_center()
                         .child(
                             gpui::div()
-                                .debug_selector(|| "export-card".into())
-                                .w(gpui::px(width))
-                                .h(gpui::px(height))
                                 .rounded(gpui::px(radius))
-                                .overflow_hidden()
-                                .bg(gpui::rgb(fill))
-                                .child(content),
+                                .border_1()
+                                .border_color(gpui::rgb(border))
+                                .shadow(shadows.clone())
+                                .child(
+                                    gpui::div()
+                                        .debug_selector(|| "export-card".into())
+                                        .w(gpui::px(width))
+                                        .h(gpui::px(height))
+                                        .rounded(gpui::px(radius))
+                                        .overflow_hidden()
+                                        .bg(gpui::rgb(fill))
+                                        .child(content),
+                                ),
                         )
                         .into_any_element()
                 }),

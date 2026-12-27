@@ -677,7 +677,7 @@ impl Render for LinuxTasksWindow {
             let icon = if failed {
                 "exclamationmark.triangle.fill"
             } else if done {
-                "checkmark.shield"
+                "checkmark.circle.fill"
             } else if source == LinuxTaskSource::Captions {
                 "waveform"
             } else if source == LinuxTaskSource::Render {
@@ -754,7 +754,7 @@ impl Render for LinuxTasksWindow {
             .px(px(t.space.xl))
             .when(rows.is_empty(), |d| {
                 d.items_center().justify_center().child(kit.empty_state(
-                    "checkmark.shield",
+                    "checkmark.circle",
                     EMPTY_TITLE,
                     EMPTY_LINE,
                 ))

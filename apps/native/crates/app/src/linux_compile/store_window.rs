@@ -12,7 +12,7 @@ use pm_services::{
         Catalog, CatalogQuery, CatalogState, KINDS, Listing, SearchWork, kind_label,
     },
 };
-use pm_shell::text::{TextEvent, TextField, TextKind};
+use pm_shell::text_input::{TextEvent, TextInputKind, TextInputView};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -131,7 +131,7 @@ pub(crate) struct StoreWindow {
     pub focus: FocusHandle,
     pub embedded: bool,
     pub slot_owner: Option<WeakEntity<crate::session::Controller>>,
-    search: Option<Entity<TextField>>,
+    search: Option<Entity<TextInputView>>,
     browse: CatalogState,
     shelves: Vec<Shelf>,
     catalog: Catalog,
@@ -183,18 +183,17 @@ impl StoreWindow {
         }
     }
 
-    pub fn attach_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn attach_search(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let input = cx.new(|cx| {
-            let mut field = TextField::new(
-                TextKind::Primary,
+            let mut field = TextInputView::with_kind(
+                TextInputKind::DenseText,
                 "Search extensions",
-                "",
+                String::new(),
                 self.tokens.clone(),
-                window,
                 cx,
             );
             field.set_placeholder("Search extensions");
-            field.set_bare(true);
+            field.set_fill(false);
             field
         });
         cx.subscribe(&input, |store, _, event: &TextEvent, cx| match event {
@@ -211,7 +210,7 @@ impl StoreWindow {
         if self.tokens != tokens {
             if let Some(input) = &self.search {
                 input.update(cx, |field, cx| {
-                    field.set_tokens(tokens.clone());
+                    field.tokens = tokens.clone();
                     cx.notify();
                 });
             }
@@ -334,11 +333,21 @@ impl StoreWindow {
 
     fn retry(&mut self, cx: &mut Context<Self>) {
         if !self.is_browsing()
+            && self.catalog.state != CatalogState::Loading
             && let Some(work) = self.catalog.more()
         {
             self.search_page(work, cx);
-        } else {
+        } else if self.catalog.state != CatalogState::Loading {
             self.submit(self.query.clone(), self.kind, cx);
+        }
+    }
+
+    fn load_more(&mut self, cx: &mut Context<Self>) {
+        if !self.is_browsing()
+            && self.catalog.state == CatalogState::Ready
+            && let Some(work) = self.catalog.more()
+        {
+            self.search_page(work, cx);
         }
     }
 
@@ -1147,12 +1156,25 @@ impl Render for StoreWindow {
                         }),
                 );
             } else if !self.is_browsing() && self.catalog.next_cursor.is_some() {
-                content = content.child(
-                    div().flex().justify_start().child(
-                        self.button("more", "Load More", false)
-                            .on_click(cx.listener(|v, _, _, cx| v.retry(cx))),
-                    ),
-                );
+                if self.catalog.state == CatalogState::Ready {
+                    content = content.child(
+                        div().flex().justify_start().child(
+                            self.button("more", "Load More", false)
+                                .on_click(cx.listener(|v, _, _, cx| v.load_more(cx))),
+                        ),
+                    );
+                } else if self.catalog.state == CatalogState::Loading {
+                    content = content.child(
+                        div()
+                            .id("store-loading-more")
+                            .flex()
+                            .items_center()
+                            .h(px(t.metrics.control))
+                            .text_size(px(t.typography.minimum))
+                            .text_color(rgb(t.colors.muted))
+                            .child("Loading more…"),
+                    );
+                }
             }
         }
 

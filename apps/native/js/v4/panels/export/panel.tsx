@@ -325,9 +325,6 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
         maxHeight: token("metrics.settings_height"),
         gap: token("space.lg"),
         overflow: "hidden",
-        borderWidth: token("metrics.border"),
-        borderColor: token("colors.separator"),
-        borderRadius: token("radius.xl"),
       }}
       metadata={{
         export: {

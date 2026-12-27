@@ -215,7 +215,7 @@ export function ColorPanel({
                 ? "Select a layer to grade it."
                 : "This kind of layer can’t be graded."
           }
-          attr={{ symbol: "circle.lefthalf.filled" }}
+          attr={{ symbol: "camera.filters" }}
           action={null}
         />
       ) : (

@@ -7,7 +7,10 @@
 //! (made on import and cached with the media), read off the main thread.
 use crate::session::Controller;
 use gpui::{prelude::*, *};
-use pm_shell::text::{TextEvent, TextField, TextKind};
+#[cfg(target_os = "linux")]
+use pm_shell::text_input::{TextEvent, TextInputKind, TextInputView as SearchField};
+#[cfg(not(target_os = "linux"))]
+use pm_shell::text::{TextEvent, TextField as SearchField, TextKind};
 use pm_transcribe::pipeline::Word;
 use serde_json::{Value, json};
 use std::{
@@ -83,7 +86,7 @@ pub struct State {
     /// Selected words (indices into the rows), first and last.
     anchor: Option<usize>,
     selection: Option<(usize, usize)>,
-    search: Option<(Entity<TextField>, Subscription)>,
+    search: Option<(Entity<SearchField>, Subscription)>,
     query: String,
     status: String,
 }
@@ -563,10 +566,33 @@ fn render(
         .search
         .get_or_insert_with(|| {
             let field = cx.new(|cx| {
-                let mut f = TextField::new(TextKind::Primary, "Search transcript", "", t.clone(), window, cx);
-                f.set_placeholder("Search transcript");
-                f.set_bare(true);
-                f
+                #[cfg(target_os = "linux")]
+                {
+                    let mut f = SearchField::with_kind(
+                        TextInputKind::DenseText,
+                        "Search transcript",
+                        String::new(),
+                        t.clone(),
+                        cx,
+                    );
+                    f.set_placeholder("Search transcript");
+                    f.set_fill(false);
+                    f
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let mut f = SearchField::new(
+                        TextKind::Primary,
+                        "Search transcript",
+                        "",
+                        t.clone(),
+                        window,
+                        cx,
+                    );
+                    f.set_placeholder("Search transcript");
+                    f.set_bare(true);
+                    f
+                }
             });
             let events = cx.subscribe(&field, |v, _, event: &TextEvent, cx| match event {
                 TextEvent::Changed(q) | TextEvent::Committed(q) => {
@@ -728,7 +754,7 @@ fn render(
             .text_color(rgb(if enabled { c.text } else { c.muted }))
             .child(label)
     };
-    let show_chrome = empty.is_none() || !v.transcript.query.trim().is_empty();
+    let show_footer = empty.is_none();
     if let Some((icon, title, message, offer_import, offer_clear)) = empty {
         list = list
             .items_center()
@@ -808,32 +834,30 @@ fn render(
         .flex_col()
         .w_full()
         .h(px(height))
-        .when(show_chrome, |d| {
-            d.child(
-                div().mx(px(m.inset)).mt(px(m.inset)).child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(t.space.sm))
-                        .h(px(m.control))
-                        .px(px(t.space.md))
-                        .rounded(px(m.control_radius))
-                        .bg(rgb(c.field))
-                        .border_1()
-                        .border_color(rgb(c.hairline))
-                        .child(pm_shell::symbol::symbol(
-                            "magnifyingglass",
-                            m.symbol_inline,
-                            pm_shell::symbol::Weight::Medium,
-                            c.muted,
-                            window,
-                        ))
-                        .child(div().flex_1().min_w(px(0.)).child(search)),
-                ),
-            )
-        })
+        .child(
+            div().mx(px(m.inset)).mt(px(m.inset)).child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(t.space.sm))
+                    .h(px(m.control))
+                    .px(px(t.space.md))
+                    .rounded(px(m.control_radius))
+                    .bg(rgb(c.field))
+                    .border_1()
+                    .border_color(rgb(c.hairline))
+                    .child(pm_shell::symbol::symbol(
+                        "magnifyingglass",
+                        m.symbol_inline,
+                        pm_shell::symbol::Weight::Medium,
+                        c.muted,
+                        window,
+                    ))
+                    .child(div().flex_1().min_w(px(0.)).child(search)),
+            ),
+        )
         .child(list)
-        .when(show_chrome, |d| d.child(footer))
+        .when(show_footer, |d| d.child(footer))
         .into_any_element()
 }
 

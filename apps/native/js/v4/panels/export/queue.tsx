@@ -82,12 +82,12 @@ function JobRow({
   const [focus, setFocus] = useState(false);
   const rendering = job.status === "Rendering";
   const symbol = {
-    Pending: "clock.fill",
+    Pending: "clock",
     Rendering: "",
-    Interrupted: "pause.fill",
-    Done: "checkmark.shield",
+    Interrupted: "pause.circle",
+    Done: "checkmark.circle.fill",
     Failed: "exclamationmark.triangle.fill",
-    Cancelled: "xmark",
+    Cancelled: "xmark.circle",
   }[job.status];
   const color =
     job.status === "Done"

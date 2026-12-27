@@ -562,13 +562,14 @@ impl Picker {
                 let value = p.channel_text(i);
                 let t = p.tokens.clone();
                 let label = p.channel_label(i);
-                let kind = if i == 9 {
-                    pm_shell::text_input::TextInputKind::DenseText
-                } else {
-                    pm_shell::text_input::TextInputKind::DenseNumber
-                };
                 let field = cx.new(|cx| {
-                    let mut field = PickerField::with_kind(kind, &label, value, t, cx);
+                    let mut field = PickerField::with_kind(
+                        pm_shell::text_input::TextInputKind::DenseText,
+                        &label,
+                        value,
+                        t,
+                        cx,
+                    );
                     field.set_key_events(true);
                     field
                 });
@@ -1633,6 +1634,7 @@ impl Picker {
                         .items_center()
                         .pl(px(if i < 9 { t.metrics.field } else { t.metrics.gap }))
                         .pr(px(t.space.xs))
+                        .when(i < 9, |d| d.font_features(pm_shell::kit::tabular()))
                         .children((i < 9).then(|| self.channel_mark(i).element(t, window)))
                         .child(div().flex_1().min_w(px(0.)).h_full().child(field.clone()))
                         .into_any_element()
