@@ -1153,6 +1153,123 @@ pub fn glyphs(chord: &str) -> String {
     s
 }
 
+/// Human-readable Linux shortcut (`Ctrl+Shift+K`, `Alt+1`, `Del`) for a W1
+/// chord or Electron accelerator. Never emits macOS modifier glyphs.
+pub fn linux_shortcut(chord: &str) -> String {
+    if chord.is_empty() {
+        return String::new();
+    }
+    let (body, plus) = match chord.strip_suffix("++") {
+        Some(b) => (b, true),
+        None => (chord, false),
+    };
+    let (mut ctrl, mut alt, mut shift) = (false, false, false);
+    let mut key = String::new();
+    for part in body.split('+') {
+        match part.to_ascii_lowercase().as_str() {
+            "commandorcontrol" | "command" | "cmd" | "control" | "ctrl" => ctrl = true,
+            "alt" => alt = true,
+            "shift" => shift = true,
+            k => key = k.to_owned(),
+        }
+    }
+    if plus {
+        key = "+".into();
+    }
+    let key = match key.as_str() {
+        "tab" => "Tab".into(),
+        "space" => "Space".into(),
+        "enter" | "return" => "Enter".into(),
+        "backspace" => "Backspace".into(),
+        "delete" => "Del".into(),
+        "escape" | "esc" => "Esc".into(),
+        "up" => "Up".into(),
+        "down" => "Down".into(),
+        "left" => "Left".into(),
+        "right" => "Right".into(),
+        "home" => "Home".into(),
+        "end" => "End".into(),
+        "pageup" => "PgUp".into(),
+        "pagedown" => "PgDn".into(),
+        "comma" => ",".into(),
+        "period" => ".".into(),
+        "minus" => "-".into(),
+        "equal" => "=".into(),
+        k if k.len() >= 2
+            && k.starts_with('f')
+            && k[1..].chars().all(|c| c.is_ascii_digit()) =>
+        {
+            k.to_uppercase()
+        }
+        k => {
+            let mut chars = k.chars();
+            match chars.next() {
+                Some(first) => {
+                    let mut out = String::new();
+                    out.extend(first.to_uppercase());
+                    out.push_str(chars.as_str());
+                    out
+                }
+                None => String::new(),
+            }
+        }
+    };
+    if key.is_empty() {
+        return String::new();
+    }
+    let mut s = String::new();
+    if ctrl {
+        s.push_str("Ctrl+");
+    }
+    if alt {
+        s.push_str("Alt+");
+    }
+    if shift {
+        s.push_str("Shift+");
+    }
+    s.push_str(&key);
+    s
+}
+
+/// Converts a raw chord or a macOS glyph string into Linux shortcut text.
+pub fn linux_display_shortcut(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    if raw.contains('+')
+        || raw.starts_with("cmd")
+        || raw.starts_with("ctrl")
+        || raw.starts_with("alt")
+        || raw.starts_with("shift")
+        || raw.starts_with("Command")
+    {
+        return linux_shortcut(raw);
+    }
+    let mut s = String::new();
+    for ch in raw.chars() {
+        match ch {
+            '⌘' | '⌃' => {
+                if !s.contains("Ctrl+") {
+                    s.push_str("Ctrl+");
+                }
+            }
+            '⌥' => s.push_str("Alt+"),
+            '⇧' => s.push_str("Shift+"),
+            '⇥' => s.push_str("Tab"),
+            '↩' => s.push_str("Enter"),
+            '⌫' => s.push_str("Backspace"),
+            '⌦' => s.push_str("Del"),
+            '⎋' => s.push_str("Esc"),
+            '↑' => s.push_str("Up"),
+            '↓' => s.push_str("Down"),
+            '←' => s.push_str("Left"),
+            '→' => s.push_str("Right"),
+            c => s.push(c),
+        }
+    }
+    s
+}
+
 /// WebKit owns DOM editing, just as AppKit's text editor owns native fields.
 pub(crate) fn owns_text_edit(is_text_view: bool, class_name: &str) -> bool {
     is_text_view || class_name.contains("WK") || class_name.contains("Web")

@@ -54,6 +54,32 @@ impl Controller {
             self.shortcut_recording.as_deref(),
             self.shortcut_asked.as_deref(),
         );
+        // Display Linux key names (Ctrl, Alt, Shift) while leaving stored
+        // chords and recording untouched.
+        if let Some(rows) = page["rows"].as_array_mut() {
+            for row in rows {
+                if let Some(chords) = row["chords"].as_array() {
+                    let linux_keys: Vec<serde_json::Value> = chords
+                        .iter()
+                        .filter_map(|c| c.as_str())
+                        .map(|c| json!(pm_shell::menu::linux_shortcut(c)))
+                        .collect();
+                    row["keys"] = serde_json::Value::Array(linux_keys);
+                }
+                if let Some(asked) = row["asked"].as_object_mut()
+                    && let Some(chord) = self.shortcut_asked.as_deref()
+                {
+                    asked.insert("keys".into(), json!(pm_shell::menu::linux_shortcut(chord)));
+                }
+            }
+        }
+        if let Some(conflicts) = page["conflicts"].as_array_mut() {
+            for clash in conflicts {
+                if let Some(chord) = clash["chord"].as_str() {
+                    clash["keys"] = json!(pm_shell::menu::linux_shortcut(chord));
+                }
+            }
+        }
         page["stamp"] = json!(stamp);
         self.shortcuts_page = page;
     }

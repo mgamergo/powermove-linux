@@ -964,33 +964,42 @@ fn split_chord_caps(chord: &str) -> Vec<String> {
     if trimmed.is_empty() {
         return Vec::new();
     }
-    if trimmed.contains('+') {
-        return trimmed
+    let has_mac_glyph = trimmed.chars().any(|c| {
+        matches!(
+            c,
+            '⌘' | '⌥' | '⇧' | '⌃' | '⇥' | '↩' | '⌫' | '⌦' | '⎋' | '↑' | '↓' | '←' | '→'
+        )
+    });
+    let converted = if has_mac_glyph {
+        pm_shell::menu::linux_display_shortcut(trimmed)
+    } else {
+        trimmed.to_owned()
+    };
+    let source = if converted.is_empty() {
+        trimmed
+    } else {
+        converted.as_str()
+    };
+    if source == "+" {
+        return vec!["+".into()];
+    }
+    let (body, trailing_plus) = match source.strip_suffix("++") {
+        Some(prefix) => (prefix, true),
+        None => (source, false),
+    };
+    if body.contains('+') || trailing_plus {
+        let mut caps: Vec<String> = body
             .split('+')
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
             .collect();
-    }
-    // macOS-style glyph chords like "⌘⇧K" or "⌥Space"
-    let mut caps = Vec::new();
-    let mut rest = trimmed;
-    while let Some(ch) = rest.chars().next() {
-        if matches!(ch, '⌘' | '⇧' | '⌥' | '⌃') {
-            caps.push(ch.to_string());
-            rest = &rest[ch.len_utf8()..];
-        } else {
-            break;
+        if trailing_plus {
+            caps.push("+".into());
         }
+        return caps;
     }
-    let tail = rest.trim();
-    if !tail.is_empty() {
-        caps.push(tail.to_owned());
-    }
-    if caps.is_empty() {
-        caps.push(trimmed.to_owned());
-    }
-    caps
+    vec![source.to_owned()]
 }
 
 fn render_keycaps(text: &str, muted: bool, t: &Tokens) -> AnyElement {
@@ -1019,13 +1028,9 @@ fn render_keycaps(text: &str, muted: bool, t: &Tokens) -> AnyElement {
                     .h(px(t.metrics.field))
                     .px(px(t.space.sm))
                     .rounded(px(t.radius.sm))
-                    .bg(rgb(if muted { t.colors.field } else { t.colors.raised }))
+                    .bg(rgb(if muted { recessed_bg(t) } else { t.colors.raised }))
                     .border_1()
-                    .border_color(rgb(if muted {
-                        t.colors.hairline
-                    } else {
-                        t.colors.separator
-                    }))
+                    .border_color(rgb(t.colors.separator))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -1128,6 +1133,10 @@ fn storage_summary_card(surface: &Surface, section_node: &Node, t: &Tokens) -> O
     }
     let sum: f64 = entries.iter().map(|(_, b)| *b).sum();
     let total = sum.max(reported_total.unwrap_or(0.0));
+    let other_bytes = (total - sum).max(0.0);
+    if other_bytes > 1024.0 {
+        entries.push(("Other".to_owned(), other_bytes));
+    }
     let palette = [
         t.colors.accent,
         t.colors.channel_blue,
@@ -1136,57 +1145,122 @@ fn storage_summary_card(surface: &Surface, section_node: &Node, t: &Tokens) -> O
         t.colors.labels.violet,
         t.colors.labels.teal,
     ];
-    let nonzero: Vec<(usize, &String, f64)> = entries
-        .iter()
-        .enumerate()
-        .filter(|(_, (_, b))| *b > 0.0)
-        .map(|(i, (n, b))| (i, n, *b))
-        .collect();
-
-    let bar = if sum > 0.0 {
-        div()
-            .w_full()
-            .h(px(t.space.md))
-            .rounded_full()
-            .bg(pm_shell::kit::ink(t.colors.text, t.ink.edge))
-            .overflow_hidden()
-            .flex()
-            .flex_row()
-            .gap(px(t.space.hair))
-            .children(nonzero.iter().map(|(i, _, bytes)| {
-                let share = (*bytes / sum).clamp(0.03, 1.0) as f32;
-                div()
-                    .h_full()
-                    .flex_grow(1.)
-                    .flex_basis(relative(share))
-                    .bg(rgb(palette[*i % palette.len()]))
-            }))
-            .into_any_element()
-    } else {
-        div()
-            .w_full()
-            .h(px(t.space.md))
-            .rounded_full()
-            .bg(pm_shell::kit::ink(t.colors.text, t.ink.edge))
-            .into_any_element()
+    let color_of = |i: usize, name: &str| {
+        if name == "Other" {
+            t.colors.muted
+        } else {
+            palette[i % palette.len()]
+        }
     };
-
-    // Show non-zero categories first in the legend, then up to 6 entries total.
+    // Sort non-zero categories largest-first, placing "Other" right after named
+    // non-zero categories so bar order, legend order, and total all agree.
     let mut legend_order: Vec<(usize, &String, f64)> = entries
         .iter()
         .enumerate()
         .map(|(i, (n, b))| (i, n, *b))
         .collect();
     legend_order.sort_by(|a, b| {
-        b.2.partial_cmp(&a.2)
-            .unwrap_or(std::cmp::Ordering::Equal)
+        let rank = |name: &str, bytes: f64| -> u8 {
+            if bytes <= 0.0 {
+                2
+            } else if name == "Other" {
+                1
+            } else {
+                0
+            }
+        };
+        rank(a.1, a.2)
+            .cmp(&rank(b.1, b.2))
+            .then_with(|| {
+                b.2.partial_cmp(&a.2)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
     });
+    let nonzero: Vec<(usize, &String, f64)> = legend_order
+        .iter()
+        .copied()
+        .filter(|(_, _, b)| *b > 0.0)
+        .collect();
+
+    let bar_h = px(t.space.md);
+    let track_bg = pm_shell::kit::ink(t.colors.text, t.ink.edge);
+    let min_seg_w = t.space.xs;
+    let bar = if total > 0.0 && !nonzero.is_empty() {
+        let raw_shares: Vec<f32> = nonzero
+            .iter()
+            .map(|(_, _, bytes)| ((*bytes / total) as f32).max(0.018))
+            .collect();
+        let share_total: f32 = raw_shares.iter().sum::<f32>().max(1.0);
+        let segments: Vec<(f32, u32)> = nonzero
+            .iter()
+            .zip(raw_shares)
+            .map(|((i, name, _), raw)| ((raw / share_total).clamp(0.01, 1.0), color_of(*i, name)))
+            .collect();
+        canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                let r = bounds.size.height / 2.0;
+                window.paint_quad(
+                    PaintQuad::new(bounds)
+                        .corner_radii(Corners::all(r))
+                        .background(track_bg),
+                );
+                let total_w = f32::from(bounds.size.width);
+                let total_h = f32::from(bounds.size.height);
+                if total_w <= 0.0 || total_h <= 0.0 {
+                    return;
+                }
+                let mut x = 0.0_f32;
+                for (idx, (share, color)) in segments.iter().enumerate() {
+                    let is_first = idx == 0;
+                    let is_last = idx + 1 == segments.len();
+                    let w = if is_last {
+                        (total_w - x).max(0.0)
+                    } else {
+                        (total_w * *share).round().max(min_seg_w)
+                    };
+                    if w > 0.0 {
+                        let seg = Bounds::new(
+                            bounds.origin + point(px(x), px(0.)),
+                            size(px(w), bounds.size.height),
+                        );
+                        let corners = Corners {
+                            top_left: if is_first { r } else { px(0.) },
+                            bottom_left: if is_first { r } else { px(0.) },
+                            top_right: if is_last { r } else { px(0.) },
+                            bottom_right: if is_last { r } else { px(0.) },
+                        };
+                        window.paint_quad(
+                            PaintQuad::new(seg)
+                                .corner_radii(corners)
+                                .background(rgb(*color)),
+                        );
+                        x += w;
+                    }
+                }
+            },
+        )
+        .flex_none()
+        .w_full()
+        .h(bar_h)
+        .into_any_element()
+    } else {
+        div()
+            .flex_none()
+            .w_full()
+            .h(bar_h)
+            .rounded_full()
+            .bg(track_bg)
+            .into_any_element()
+    };
+
     let legend = legend_order
         .into_iter()
-        .take(6)
+        .filter(|(_, _, bytes)| *bytes > 0.0)
+        .take(7)
         .map(|(i, name, bytes)| {
             let dot_color = if bytes > 0.0 {
-                palette[i % palette.len()]
+                color_of(i, name)
             } else {
                 t.colors.faint
             };
@@ -1361,7 +1435,7 @@ fn render_visual_picker(
     let t = view.settings_tokens();
     let surface = &view.publication.surface;
     if kind == "plans" {
-        return render_plans_picker(view, node, cx);
+        return render_plans_picker(view, node, window, cx);
     }
     let disabled = is_disabled(node);
     let mut tiles: Vec<AnyElement> = Vec::new();
@@ -1429,40 +1503,51 @@ fn render_visual_picker(
                     ),
             );
 
-        tiles.push(
-            div()
-                .id(("settings-picker-opt", child_id))
-                .flex_1()
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap(px(t.space.sm))
-                .when(!disabled, |d| {
-                    d.cursor_pointer().on_click(cx.listener(move |v, _, _, cx| {
-                        v.settings_click(child_id, cx);
+        let mut tile_btn = div()
+            .id(("settings-picker-opt", child_id))
+            .role(Role::RadioButton)
+            .aria_label(title.clone())
+            .aria_selected(selected)
+            .flex_1()
+            .p(px(t.space.xs))
+            .rounded(px(t.settings.picker_radius))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(t.space.sm))
+            .when(!disabled, |d| {
+                d.cursor_pointer().on_click(cx.listener(move |v, _, _, cx| {
+                    v.settings_click(child_id, cx);
+                }))
+            })
+            .when(disabled, |d| d.opacity(0.5))
+            .child(tile)
+            .child(
+                div()
+                    .text_size(px(t.typography.minimum))
+                    .font_weight(if selected {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(rgb(if selected {
+                        t.colors.text
+                    } else {
+                        t.colors.muted
                     }))
-                })
-                .when(disabled, |d| d.opacity(0.5))
-                .child(tile)
-                .child(
-                    div()
-                        .text_size(px(t.typography.minimum))
-                        .font_weight(if selected {
-                            FontWeight::MEDIUM
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .text_color(rgb(if selected {
-                            t.colors.text
-                        } else {
-                            t.colors.muted
-                        }))
-                        .child(title),
-                )
-                .into_any_element(),
-        );
+                    .child(title),
+            );
+        if !disabled {
+            tile_btn = attach_keyboard_focus(
+                tile_btn,
+                view.settings_focus(child_id),
+                t.settings.picker_radius,
+                t,
+                window,
+            );
+        }
+        tiles.push(tile_btn.into_any_element());
     }
-    let _ = window;
     div()
         .w_full()
         .pt(px(t.space.sm))
@@ -1477,6 +1562,7 @@ fn render_visual_picker(
 fn render_plans_picker(
     view: &SurfaceView,
     node: &Node,
+    window: &Window,
     cx: &mut Context<SurfaceView>,
 ) -> AnyElement {
     let t = view.settings_tokens();
@@ -1521,8 +1607,10 @@ fn render_plans_picker(
                 .child(status.to_owned())
                 .into_any_element()
         } else if !action_raw.is_empty() {
-            div()
+            let mut cta = div()
                 .id(("settings-plan-cta", child_id))
+                .role(Role::Button)
+                .aria_label(action_raw.clone())
                 .w_full()
                 .h(px(t.metrics.control))
                 .rounded(px(t.radius.md))
@@ -1538,8 +1626,17 @@ fn render_plans_picker(
                         v.settings_click(child_id, cx);
                     }))
                 })
-                .child(action_raw)
-                .into_any_element()
+                .child(action_raw);
+            if !disabled {
+                cta = attach_keyboard_focus(
+                    cta,
+                    view.settings_focus(child_id),
+                    t.radius.md,
+                    t,
+                    window,
+                );
+            }
+            cta.into_any_element()
         } else {
             div().into_any_element()
         };
@@ -1650,6 +1747,88 @@ fn card_bg(t: &Tokens) -> u32 {
     }
 }
 
+fn recessed_bg(t: &Tokens) -> u32 {
+    if t.scheme == Scheme::Dark {
+        t.colors.window
+    } else {
+        t.colors.panel_secondary
+    }
+}
+
+fn attach_keyboard_focus(
+    mut el: Stateful<Div>,
+    focus: Option<FocusHandle>,
+    radius: f32,
+    t: &Tokens,
+    window: &Window,
+) -> Stateful<Div> {
+    if let Some(handle) = focus {
+        let focused = handle.is_focused(window) && window.last_input_was_keyboard();
+        el = el.track_focus(&handle);
+        if focused {
+            let (ring_color, ring_width, _) = t.focus_ring();
+            el = el.rounded(px(radius)).shadow(vec![BoxShadow {
+                color: pm_shell::kit::ink(ring_color, 1.).into(),
+                offset: point(px(0.), px(0.)),
+                blur_radius: px(0.),
+                spread_radius: px(ring_width),
+                inset: false,
+            }]);
+        }
+    }
+    el
+}
+
+fn has_component(surface: &Surface, id: Id, target: Component) -> bool {
+    let Some(node) = surface.node(id) else {
+        return false;
+    };
+    if Component::of(node) == Some(target) {
+        return true;
+    }
+    node.children
+        .iter()
+        .any(|&cid| has_component(surface, cid, target))
+}
+
+fn should_hide_row(surface: &Surface, id: Id) -> bool {
+    let Some(node) = surface.node(id) else {
+        return true;
+    };
+    semantic(node) == Some("settings.row.project.background")
+        && !has_component(surface, id, Component::ColourWell)
+}
+
+fn render_disabled_off_switch(t: &Tokens) -> AnyElement {
+    let w = t.space.xl + t.space.xl + t.space.xs;
+    let h = t.space.xl + t.space.xs;
+    let pad = t.space.hair;
+    let knob = t.space.xl;
+    div()
+        .id("settings-remember-disabled-switch")
+        .flex_none()
+        .relative()
+        .w(px(w))
+        .h(px(h))
+        .rounded_full()
+        .bg(rgb(t.colors.fill_strong))
+        .border_1()
+        .border_color(rgb(t.colors.separator))
+        .opacity(0.45)
+        .role(Role::Switch)
+        .aria_disabled(true)
+        .child(
+            div()
+                .absolute()
+                .top(px(pad))
+                .left(px(pad))
+                .size(px(knob))
+                .rounded_full()
+                .bg(rgb(t.colors.white)),
+        )
+        .into_any_element()
+}
+
 fn join_with_separators(children: Vec<AnyElement>, t: &Tokens) -> Vec<AnyElement> {
     let mut out = Vec::with_capacity(children.len() * 2);
     for (idx, child) in children.into_iter().enumerate() {
@@ -1693,7 +1872,7 @@ fn render_children(
     let surface = &view.publication.surface;
     ids.iter()
         .copied()
-        .filter(|&cid| !is_empty_node(surface, cid))
+        .filter(|&cid| !is_empty_node(surface, cid) && !should_hide_row(surface, cid))
         .map(|cid| view.settings_child(cid, window, cx, skip))
         .collect()
 }
@@ -1785,7 +1964,14 @@ pub(crate) fn render_node(
         "nameButton" => return Some(render_name_button(view, id, node, cx)),
         "detailChevron" => return Some(render_detail_chevron(view, id, window, cx)),
         "shortcutButton" | "shortcutRecorder" => {
-            return Some(render_shortcut_btn(view, id, node, kind == "shortcutRecorder", cx));
+            return Some(render_shortcut_btn(
+                view,
+                id,
+                node,
+                kind == "shortcutRecorder",
+                window,
+                cx,
+            ));
         }
         "meter" => return Some(render_meter(view.settings_tokens(), node)),
         "chart" => return Some(render_chart(view.settings_tokens(), node)),
@@ -2109,9 +2295,9 @@ fn render_path(view: &SurfaceView, node: &Node, window: &Window) -> AnyElement {
         .px(px(t.space.md))
         .py(px(t.space.xs))
         .rounded(px(t.radius.sm))
-        .bg(rgb(t.colors.field))
+        .bg(rgb(recessed_bg(t)))
         .border_1()
-        .border_color(rgb(t.colors.hairline))
+        .border_color(rgb(t.colors.separator))
         .flex()
         .flex_row()
         .items_center()
@@ -2349,12 +2535,14 @@ fn render_shortcut_btn(
     id: Id,
     node: &Node,
     recording: bool,
+    window: &Window,
     cx: &mut Context<SurfaceView>,
 ) -> AnyElement {
     let t = view.settings_tokens();
     let text = button_text(&view.publication.surface, node);
     let disabled = is_disabled(node);
     let hover_bg = t.colors.hover;
+    let radius = if recording { t.radius.md } else { t.radius.sm };
     let body: AnyElement = if recording {
         div()
             .flex_none()
@@ -2380,15 +2568,15 @@ fn render_shortcut_btn(
             .h(px(t.metrics.control))
             .px(px(t.space.md))
             .rounded(px(t.radius.sm))
-            .bg(rgb(t.colors.field))
+            .bg(rgb(recessed_bg(t)))
             .border_1()
-            .border_color(rgb(t.colors.hairline))
+            .border_color(rgb(t.colors.separator))
             .hover_style(move |s| s.bg(rgb(hover_bg)))
             .flex()
             .items_center()
             .justify_center()
             .text_size(px(t.typography.minimum))
-            .text_color(rgb(t.colors.faint))
+            .text_color(rgb(t.colors.muted))
             .child("None")
             .into_any_element()
     } else {
@@ -2400,16 +2588,21 @@ fn render_shortcut_btn(
             .child(render_keycaps(&text, false, t))
             .into_any_element()
     };
-    div()
+    let mut el = div()
         .id(("settings-shortcut", id))
+        .role(Role::Button)
+        .aria_label(node_label(node).to_owned())
         .flex_none()
         .when(!disabled, |d| {
             d.cursor_pointer().on_click(cx.listener(move |v, _, _, cx| {
                 v.settings_click(id, cx);
             }))
         })
-        .child(body)
-        .into_any_element()
+        .child(body);
+    if !disabled {
+        el = attach_keyboard_focus(el, view.settings_focus(id), radius, t, window);
+    }
+    el.into_any_element()
 }
 
 #[inline(never)]
@@ -3107,9 +3300,9 @@ fn render_secure_field(t: &Tokens, node: &Node) -> AnyElement {
         .h(px(t.metrics.control))
         .px(px(t.space.md))
         .rounded(px(t.radius.md))
-        .bg(rgb(t.colors.field))
+        .bg(rgb(recessed_bg(t)))
         .border_1()
-        .border_color(rgb(t.colors.hairline))
+        .border_color(rgb(t.colors.separator))
         .flex()
         .items_center()
         .when(disabled, |d| d.opacity(0.5))
@@ -3328,6 +3521,12 @@ fn render_row(
                 trailing.push(view.settings_child(cid, window, cx, skip));
             }
         }
+    }
+
+    if semantic(node) == Some("settings.row.account.remember")
+        && !has_component(surface, node.id, Component::Switch)
+    {
+        trailing.push(render_disabled_off_switch(t));
     }
 
     let copy_col = div()
