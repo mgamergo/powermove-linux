@@ -333,6 +333,10 @@ fn overlay_point(frame: Bounds<Pixels>, at: [f32; 2]) -> Point<Pixels> {
     )
 }
 
+fn snap_coord(value: Pixels, scale: f32) -> Pixels {
+    px((f32::from(value) * scale).round() / scale)
+}
+
 fn paint_overlay_line(
     window: &mut Window,
     frame: Bounds<Pixels>,
@@ -341,9 +345,33 @@ fn paint_overlay_line(
     color: [f32; 4],
     width: f32,
 ) {
-    let mut path = PathBuilder::stroke(px(width.max(0.5)));
-    path.move_to(overlay_point(frame, from));
-    path.line_to(overlay_point(frame, to));
+    let scale = window.scale_factor().max(1.);
+    let thickness = (width.max(1. / scale) * scale).round().max(1.) / scale;
+    let a = overlay_point(frame, from);
+    let b = overlay_point(frame, to);
+    if (f32::from(a.y) - f32::from(b.y)).abs() <= 0.5 / scale {
+        let y = snap_coord(a.y, scale) - px(thickness * 0.5);
+        let x0 = snap_coord(a.x.min(b.x), scale);
+        let x1 = snap_coord(a.x.max(b.x), scale);
+        window.paint_quad(
+            PaintQuad::new(Bounds::new(point(x0, y), size((x1 - x0).max(px(thickness)), px(thickness))))
+                .background(overlay_color(color)),
+        );
+        return;
+    }
+    if (f32::from(a.x) - f32::from(b.x)).abs() <= 0.5 / scale {
+        let x = snap_coord(a.x, scale) - px(thickness * 0.5);
+        let y0 = snap_coord(a.y.min(b.y), scale);
+        let y1 = snap_coord(a.y.max(b.y), scale);
+        window.paint_quad(
+            PaintQuad::new(Bounds::new(point(x, y0), size(px(thickness), (y1 - y0).max(px(thickness)))))
+                .background(overlay_color(color)),
+        );
+        return;
+    }
+    let mut path = PathBuilder::stroke(px(thickness));
+    path.move_to(a);
+    path.line_to(b);
     if let Ok(path) = path.build() {
         window.paint_path(path, overlay_color(color));
     }
@@ -351,8 +379,10 @@ fn paint_overlay_line(
 
 fn paint_overlay_mark(window: &mut Window, frame: Bounds<Pixels>, mark: crate::gizmo_layer::Mark) {
     use crate::gizmo_layer::Shape;
-    let center = overlay_point(frame, mark.at);
-    let hairline = 1. / window.scale_factor();
+    let scale = window.scale_factor().max(1.);
+    let raw_center = overlay_point(frame, mark.at);
+    let center = point(snap_coord(raw_center.x, scale), snap_coord(raw_center.y, scale));
+    let hairline = 1. / scale;
     if let Some(halo) = mark.halo {
         let mut shadow = mark;
         shadow.halo = None;
@@ -634,7 +664,9 @@ impl Render for PopoutView {
                         Some((origin, composition, scale, texture, surface.static_lines()))
                     },
                     move |bounds, picture, window, _cx| {
-                        window.paint_quad(PaintQuad::new(bounds).background(black()));
+                        window.paint_quad(
+                            PaintQuad::new(bounds).background(rgb(pm_shell::scale().colors.viewer)),
+                        );
                         let Some((origin, composition, scale, texture, static_lines)) = picture
                         else {
                             return;
@@ -714,7 +746,9 @@ pub(crate) fn panel(
                 ))
             },
             move |bounds, picture, window, _cx| {
-                window.paint_quad(PaintQuad::new(bounds).background(black()));
+                window.paint_quad(
+                    PaintQuad::new(bounds).background(rgb(pm_shell::scale().colors.viewer)),
+                );
                 let Some((frame, texture, static_lines, lines, marks)) = picture else {
                     return;
                 };

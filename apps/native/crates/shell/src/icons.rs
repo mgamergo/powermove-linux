@@ -183,6 +183,8 @@ pub fn glyph(name: &str) -> Option<Glyph> {
         "backward.frame.fill" => g(drawn!("backward-frame")),
         "forward.frame.fill" => g(drawn!("forward-frame")),
         "forward.end.fill" => g(drawn!("forward-end")),
+        "repeat" => g(drawn!("repeat")),
+        "viewfinder" => g(drawn!("viewfinder")),
         // What a value is, inside its well (Properties).
         "angle" => g(drawn!("angle")),
         "skew" => g(drawn!("skew")),
@@ -496,6 +498,8 @@ mod tests {
         "backward.frame.fill",
         "forward.frame.fill",
         "forward.end.fill",
+        "repeat",
+        "viewfinder",
         "angle",
         "skew",
         "circle.lefthalf.filled",

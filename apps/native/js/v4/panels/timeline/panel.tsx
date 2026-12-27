@@ -22,10 +22,6 @@ import { nativeEvent } from "./session";
  * (a caller may return nothing). */
 type Send = (intent: Intent) => unknown;
 const t = UI.token;
-const reading = {
-  color: t("colors.secondary"),
-  fontSize: t("typography.reading"),
-};
 const line = { display: "flex", flexDirection: "row", alignItems: "center" };
 /** v1's empty composition offers these, in this order (Command / Shift /
  * Option shown as on the menus). */
@@ -409,7 +405,7 @@ function Head({ frame: f, send, banded }: { frame: TimelineFrame; send: Send; ba
         // In a band shared with the column headers it takes what they leave.
         ...(banded ? { flexGrow: 1 } : { height: t("metrics.ruler") }),
         paddingLeft: f.toolbarDensity === "compact" ? toolbarGap(f) : t("metrics.inset"),
-        paddingRight: toolbarGap(f),
+        paddingRight: f.toolbarDensity === "compact" ? toolbarGap(f) : t("metrics.inset"),
       }}
     >
       <div style={{ ...line, gap: toolbarGap(f) }}>
@@ -1934,69 +1930,81 @@ export function TimelinePanel({
                     />
                   ))}
                 </UI.Tree>
-                {f.window.total === 0 && (
-                  // An empty composition: the whole layer area, centred,
-                  // inset from its edges (the playhead never enters it).
-                  // The sentence wraps rather than touch the divider; a
-                  // short panel clips the block below the ruler.
-                  <div
-                    id="timeline:empty"
-                    style={{
-                      position: "absolute",
-                      inset: "fill",
-                      display: "flex",
-                      flexDirection: "column",
-                      alignItems: "center",
-                      justifyContent: "center",
-                      gap: t("metrics.inset"),
-                      padding: t("metrics.inset"),
-                      overflow: "hidden",
-                    }}
-                  >
-                    {/* v1's empty composition: what to add first, each
-                        with its shortcut (in the button's help), then the
-                        drop. */}
-                    <text
-                      style={{
-                        ...text,
-                        textAlign: "center",
-                        whiteSpace: "normal",
-                      }}
-                    >
-                      This composition is empty
-                    </text>
-                    <div
-                      style={{
-                        ...line,
-                        flexWrap: "wrap",
-                        justifyContent: "center",
-                        gap: t("metrics.gap"),
-                      }}
-                    >
-                      {EMPTY_ACTIONS.map(([label, command, keys]) => (
-                        <UI.PushButton
-                          key={command}
-                          id={`timeline:empty:${command}`}
-                          label={label}
-                          title={`${label.replace("…", "")} (${keys})`}
-                          tabIndex={-1}
-                          onClick={action(send, { type: "run", command })}
-                        />
-                      ))}
-                    </div>
-                    <text
-                      style={{
-                        ...reading,
-                        textAlign: "center",
-                        whiteSpace: "normal",
-                      }}
-                    >
-                      or drop media here
-                    </text>
-                  </div>
-                )}
               </div>
             </div>
+            {f.window.total === 0 && (
+              // An empty composition: centred in the full panel below the
+              // ruler and above the footer so the action buttons sit on one
+              // row without wrapping.
+              <div
+                style={{
+                  position: "absolute",
+                  left: t("metrics.inset"),
+                  right: t("metrics.inset"),
+                  top: t("metrics.ruler"),
+                  bottom: t("metrics.ruler"),
+                }}
+              >
+                <div
+                  id="timeline:empty"
+                  style={{
+                    position: "absolute",
+                    inset: "fill",
+                    display: "flex",
+                    flexDirection: "column",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    gap: t("metrics.inset"),
+                    padding: t("metrics.inset"),
+                    overflow: "hidden",
+                  }}
+                >
+                  {/* v1's empty composition: what to add first, each
+                      with its shortcut (in the button's help), then the
+                      drop. */}
+                  <text
+                    style={{
+                      color: t("colors.text"),
+                      fontSize: t("typography.title"),
+                      fontWeight: t("typography.semibold_weight"),
+                      textAlign: "center",
+                      whiteSpace: "normal",
+                    }}
+                  >
+                    This composition is empty
+                  </text>
+                  <div
+                    style={{
+                      ...line,
+                      flexWrap: "wrap",
+                      justifyContent: "center",
+                      gap: t("metrics.gap"),
+                    }}
+                  >
+                    {EMPTY_ACTIONS.map(([label, command, keys]) => (
+                      <UI.PushButton
+                        key={command}
+                        id={`timeline:empty:${command}`}
+                        label={label}
+                        title={`${label.replace("…", "")} (${keys})`}
+                        tabIndex={-1}
+                        onClick={action(send, { type: "run", command })}
+                      />
+                    ))}
+                  </div>
+                  <text
+                    style={{
+                      color: t("colors.muted"),
+                      fontSize: t("typography.minimum"),
+                      textAlign: "center",
+                      whiteSpace: "normal",
+                    }}
+                  >
+                    or drop media here
+                  </text>
+                </div>
+              </div>
+            )}
             {f.announcement && (
               // A refused edit stays visible: a quiet capsule over the tracks,
               // also announced (role="status").
