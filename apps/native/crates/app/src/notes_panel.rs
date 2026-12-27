@@ -287,9 +287,16 @@ fn render<H: NotesPanelController>(
     let _ = window;
     let t = v.notes_tokens();
     let Some(p) = v.notes_published() else {
-        return pm_shell::view::empty_state(&t, "No Notes", "Open a project to write its notes.")
-            .size_full()
-            .into_any_element();
+        return pm_shell::kit::empty_state(
+            &t,
+            "doc.text",
+            "No Notes",
+            "Open a project to write its notes.",
+        )
+        .size_full()
+        .justify_center()
+        .p(px(t.metrics.inset))
+        .into_any_element();
     };
     let session = session(&p);
     let text = published_notes(&p);
@@ -325,7 +332,7 @@ fn render<H: NotesPanelController>(
                 field.set_placeholder(
                     "Direction notes — saved with this project as its creative brief.",
                 );
-                field.set_fill(true);
+                field.set_fill(false);
                 field.set_line_bounds(4, 12);
                 field
             });
@@ -363,23 +370,36 @@ fn render<H: NotesPanelController>(
         }
     }
     let (c, m, ty) = (&t.colors, &t.metrics, &t.typography);
+    let editor = div()
+        .flex_1()
+        .min_h_0()
+        .when(cfg!(target_os = "linux"), |d| {
+            d.p(px(t.space.md))
+                .rounded(px(m.control_radius))
+                .bg(rgb(c.field))
+                .border_1()
+                .border_color(rgb(c.hairline))
+        })
+        .child(field);
     div()
         .id("notes")
         .flex()
         .flex_col()
         .w_full()
         .h(px((bounds.h - m.header).max(0.)))
-        .p(px(m.gap))
-        .gap(px(m.border * 2.))
-        .child(div().flex_1().min_h_0().child(field))
-        .child(
-            div()
-                .flex_none()
-                .h(px(ty.minimum * 1.4))
-                .text_size(px(ty.minimum))
-                .text_color(rgb(c.muted))
-                .child(v.notes_state().status.clone()),
-        )
+        .p(px(m.inset))
+        .gap(px(t.space.xs))
+        .child(editor)
+        .when(!v.notes_state().status.is_empty(), |d| {
+            d.child(
+                div()
+                    .flex_none()
+                    .min_h(px(ty.minimum * 1.4))
+                    .text_size(px(ty.minimum))
+                    .text_color(rgb(c.muted))
+                    .child(v.notes_state().status.clone()),
+            )
+        })
         .into_any_element()
 }
 

@@ -105,11 +105,15 @@ fn render<H: PerfPanelController>(v: &mut H, cx: &mut Context<H>) -> AnyElement 
     let t = v.perf_tokens();
     if !v.perf_project_open() {
         v.perf_state().perf.visible = false;
-        return pm_shell::view::empty_state(
+        return pm_shell::kit::empty_state(
             &t,
+            "speed",
             "No Project Open",
             "Open a project to see its performance.",
         )
+        .size_full()
+        .justify_center()
+        .p(px(t.metrics.inset))
         .into_any_element();
     }
     v.perf_state().painted = Some(Instant::now());
@@ -119,33 +123,46 @@ fn render<H: PerfPanelController>(v: &mut H, cx: &mut Context<H>) -> AnyElement 
     }
     let (c, m) = (&t.colors, &t.metrics);
     let sample = v.perf_state().perf.sample.as_ref();
-    let mut rows = div()
-        .id("performance")
-        .role(Role::Table)
-        .aria_label("Performance")
+    let mut card = div()
+        .flex_none()
         .flex()
         .flex_col()
-        .p(px(m.gap))
-        .text_size(px(t.typography.body));
-    for (key, label) in PERFORMANCE_LABELS {
+        .rounded(px(t.radius.lg))
+        .bg(rgb(c.fill))
+        .border_1()
+        .border_color(rgb(c.hairline))
+        .overflow_hidden();
+    for (idx, (key, label)) in PERFORMANCE_LABELS.iter().enumerate() {
         let metric = sample.and_then(|s| s.metrics.get(*key));
         let value = metric.and_then(text);
         let spoken = format!(
             "{label}, {}",
             value.clone().unwrap_or("not available".into())
         );
-        rows = rows.child(
+        if idx > 0 {
+            card = card.child(
+                div()
+                    .h(px(m.border))
+                    .mx(px(m.inset))
+                    .bg(rgb(c.hairline)),
+            );
+        }
+        card = card.child(
             div()
                 .id(*key)
                 .role(Role::Row)
                 .aria_label(spoken)
                 .flex()
                 .items_center()
+                .justify_between()
+                .gap(px(t.space.md))
                 .h(px(m.row))
+                .px(px(m.inset))
                 .child(
                     div()
-                        .flex_none()
-                        .w(px(m.settings_sidebar / 1.5))
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
                         .text_color(rgb(c.secondary))
                         .child(*label),
                 )
@@ -153,8 +170,9 @@ fn render<H: PerfPanelController>(v: &mut H, cx: &mut Context<H>) -> AnyElement 
                     let unreported = matches!(metric, Some(Metric::Unavailable(_)));
                     div()
                         .id(SharedString::from(format!("{key}-value")))
-                        .font_features(FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)])))
-                        .when_some(value.clone(), |d, value| d.child(value))
+                        .flex_none()
+                        .font_features(pm_shell::kit::tabular())
+                        .when_some(value.clone(), |d, value| d.text_color(rgb(c.text)).child(value))
                         .when(value.is_none(), |d| d.text_color(rgb(c.muted)).child("—"))
                         .when(unreported, |d| {
                             d.tooltip(pm_shell::view::tooltip(&t, NOT_REPORTED))
@@ -162,7 +180,18 @@ fn render<H: PerfPanelController>(v: &mut H, cx: &mut Context<H>) -> AnyElement 
                 }),
         );
     }
-    rows.into_any_element()
+    div()
+        .id("performance")
+        .role(Role::Table)
+        .aria_label("Performance")
+        .size_full()
+        .flex()
+        .flex_col()
+        .overflow_y_scroll()
+        .p(px(m.inset))
+        .text_size(px(t.typography.body))
+        .child(card)
+        .into_any_element()
 }
 
 fn text(metric: &Metric) -> Option<String> {

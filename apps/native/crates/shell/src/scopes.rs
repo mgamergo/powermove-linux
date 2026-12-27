@@ -435,6 +435,49 @@ impl ScopesView {
                     }
                 }))
         };
+        let more_button = {
+            #[cfg(target_os = "linux")]
+            {
+                let hover = c.hover;
+                let glyph = crate::symbol::rasterize(
+                    "slider.horizontal.3",
+                    m.symbol_inline,
+                    crate::symbol::Weight::Medium,
+                    c.secondary,
+                    2.,
+                );
+                div()
+                    .id("scope-more")
+                    .role(Role::Button)
+                    .aria_label("Scope Options")
+                    .tab_index(0)
+                    .size(px(m.hit))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(m.control_radius))
+                    .cursor_pointer()
+                    .hover_style(move |s| s.bg(rgb(hover)))
+                    .tooltip(crate::kit::tooltip(t, "Scope Options"))
+                    .child(match glyph {
+                        Some(image) => img(ImageSource::Render(image))
+                            .flex_none()
+                            .size(px(m.symbol_inline))
+                            .into_any_element(),
+                        None => div().size(px(m.symbol_inline)).into_any_element(),
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |v, _, window, cx| {
+                        if let Some(request) = v.on_menu.clone() {
+                            window.defer(cx, move |window, cx| request(Menu::More, window, cx));
+                        }
+                    }))
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                button("scope-more", "⋯".into(), "More", Menu::More)
+            }
+        };
         div()
             .flex()
             .flex_row()
@@ -448,7 +491,7 @@ impl ScopesView {
                 "Scope",
                 Menu::Scope,
             ))
-            .child(button("scope-more", "⋯".into(), "More", Menu::More))
+            .child(more_button)
     }
 }
 
@@ -505,15 +548,15 @@ impl Render for ScopesView {
         let traces = self.image.is_some() && self.error.is_none();
         if traces && matches!(self.kind, Kind::Waveform | Kind::Parade) {
             plot = plot.children(scale(self.extended).iter().map(|(fraction, text)| {
-                label((*text).into())
-                    .absolute()
-                    .left(px(m.gap))
-                    .top(relative(1.0 - fraction))
-                    .mt(px(if *fraction > 0.5 {
-                        0.
-                    } else {
-                        -ty.minimum * 1.3
-                    }))
+                let el = label((*text).into()).absolute().left(px(m.gap));
+                if *fraction >= 0.99 {
+                    el.top(px(t.space.hair))
+                } else if *fraction <= 0.01 {
+                    el.bottom(px(t.space.hair))
+                } else {
+                    el.top(relative(1.0 - fraction))
+                        .mt(px(-ty.minimum * 0.65))
+                }
             }));
         }
         if traces && self.kind == Kind::Parade {

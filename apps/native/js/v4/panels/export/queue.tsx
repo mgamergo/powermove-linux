@@ -121,6 +121,8 @@ function JobRow({
         height: t("metrics.export_job_row"),
         minHeight: t("metrics.export_job_row"),
         gap: t("space.md"),
+        paddingLeft: t("metrics.inset"),
+        paddingRight: t("metrics.inset"),
       }}
     >
       <div
@@ -267,6 +269,25 @@ export function RenderQueue({
         compact
       />
     );
+  const card = {
+    ...stack,
+    background: t("colors.fill"),
+    borderRadius: t("metrics.group_radius"),
+    borderWidth: t("metrics.border"),
+    borderColor: t("colors.hairline"),
+    overflow: "hidden",
+  } as const;
+  const divider = (key: string) => (
+    <div
+      key={key}
+      style={{
+        height: t("metrics.border"),
+        marginLeft: t("metrics.inset"),
+        marginRight: t("metrics.inset"),
+        background: t("colors.separator"),
+      }}
+    />
+  );
   return (
     <div id="export.queue" style={{ ...stack, gap: t("space.lg") }}>
       {pending.length ? (
@@ -277,6 +298,7 @@ export function RenderQueue({
               justifyContent: "space-between",
               height: t("metrics.hit"),
               marginBottom: t("space.xs"),
+              paddingLeft: t("metrics.inset"),
             }}
           >
             <text id="export.queue.pending-count" style={sectionLabel}>{`Queue · ${pending.length}`}</text>
@@ -295,16 +317,21 @@ export function RenderQueue({
               onClick={() => watch(model.command("export.queue.render"))}
             />
           </div>
-          {pending.map((job) => (
-            <JobRow
-              key={job.id}
-              job={job}
-              model={model}
-              watch={watch}
-              canMoveUp={job.id !== firstWaiting}
-              canMoveDown={job.id !== lastWaiting}
-            />
-          ))}
+          <div style={card}>
+            {pending.flatMap((job, i) => {
+              const item = (
+                <JobRow
+                  key={job.id}
+                  job={job}
+                  model={model}
+                  watch={watch}
+                  canMoveUp={job.id !== firstWaiting}
+                  canMoveDown={job.id !== lastWaiting}
+                />
+              );
+              return i === 0 ? [item] : [divider(`pending-div-${job.id}`), item];
+            })}
+          </div>
         </div>
       ) : null}
       {history.length ? (
@@ -315,6 +342,7 @@ export function RenderQueue({
               justifyContent: "space-between",
               height: t("metrics.hit"),
               marginBottom: t("space.xs"),
+              paddingLeft: t("metrics.inset"),
             }}
           >
             <text style={sectionLabel}>History</text>
@@ -323,15 +351,29 @@ export function RenderQueue({
               label="Clear"
               title="Clear finished jobs"
               disabled={!history.length}
-              style={{ fontSize: t("typography.minimum") }}
+              style={{
+                fontSize: t("typography.minimum"),
+                height: t("metrics.hit"),
+                paddingLeft: t("space.md"),
+                paddingRight: t("space.md"),
+                borderRadius: t("metrics.control_radius"),
+                background: t("colors.raised"),
+                borderWidth: t("metrics.border"),
+                borderColor: t("colors.hairline"),
+              }}
               onClick={() => watch(model.queueAction(0, "clear"))}
             >
               Clear
             </UI.ToolbarItem>
           </div>
-          {history.map((job) => (
-            <JobRow key={job.id} job={job} model={model} watch={watch} />
-          ))}
+          <div style={card}>
+            {history.flatMap((job, i) => {
+              const item = (
+                <JobRow key={job.id} job={job} model={model} watch={watch} />
+              );
+              return i === 0 ? [item] : [divider(`history-div-${job.id}`), item];
+            })}
+          </div>
         </div>
       ) : null}
     </div>

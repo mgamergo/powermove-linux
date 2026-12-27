@@ -240,15 +240,19 @@ impl Render for ToastView {
         };
         div()
             .absolute()
-            .bottom(px(24.))
+            .bottom(px(tokens.space.xxl))
             .left(px(0.))
             .w_full()
             .flex()
-            .when(corner, |d| d.justify_end().pr(px(24.)))
+            .when(corner, |d| d.justify_end().pr(px(tokens.space.xxl)))
             .when(!corner, |d| d.justify_center())
             .child(
                 pill.role(Role::Status)
-                .when(cfg!(target_os = "linux"), |d| d.aria_live(gpui::accesskit::Live::Polite))
+                    .when(cfg!(target_os = "linux"), |d| {
+                        d.border_1()
+                            .border_color(rgb(tokens.colors.separator))
+                            .aria_live(gpui::accesskit::Live::Polite)
+                    })
                     .on_hover(cx.listener(|v, hovered: &bool, _, cx| {
                         if let Some(toast) = &mut v.toast {
                             toast.update(Instant::now(), *hovered);

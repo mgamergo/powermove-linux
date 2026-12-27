@@ -261,7 +261,7 @@ pub fn glyph(name: &str) -> Option<Glyph> {
         // Onboarding's community links, monochrome.
         "brand.discord" => g(pierre!("BrandDiscord")),
         "brand.github" => g(pierre!("BrandGithub")),
-        // Linux fallbacks for SF Symbols used across the Agent panel.
+        // Linux fallbacks for SF Symbols used across the Agent panel and Export windows.
         #[cfg(target_os = "linux")]
         "checkmark" => g(r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M3 8.5L6.5 12L13 4.5" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg>"#),
         #[cfg(target_os = "linux")]
@@ -310,6 +310,26 @@ pub fn glyph(name: &str) -> Option<Glyph> {
         "display" => g(pierre!("Laptop")),
         #[cfg(target_os = "linux")]
         "pin" => g(pierre!("TagFill")),
+        #[cfg(target_os = "linux")]
+        "checkmark.circle" => g(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="6.25" stroke="black" stroke-width="1.5"/><path d="M5.25 8.15L7.1 10L10.75 6" stroke="black" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>"#,
+        ),
+        #[cfg(target_os = "linux")]
+        "checkmark.circle.fill" => g(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path fill="black" fill-rule="evenodd" d="M8 1a7 7 0 1 0 0 14A7 7 0 0 0 8 1Zm3.28 5.22a.75.75 0 0 0-1.06-1.06L7.1 8.28 5.78 6.96a.75.75 0 0 0-1.06 1.06l1.85 1.85a.75.75 0 0 0 1.06 0l3.65-3.65Z"/></svg>"#,
+        ),
+        #[cfg(target_os = "linux")]
+        "pause.circle" => g(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="6.25" stroke="black" stroke-width="1.5"/><path d="M6.4 5.5V10.5M9.6 5.5V10.5" stroke="black" stroke-width="1.5" stroke-linecap="round"/></svg>"#,
+        ),
+        #[cfg(target_os = "linux")]
+        "xmark.circle" => g(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="6.25" stroke="black" stroke-width="1.5"/><path d="M5.75 5.75L10.25 10.25M10.25 5.75L5.75 10.25" stroke="black" stroke-width="1.5" stroke-linecap="round"/></svg>"#,
+        ),
+        #[cfg(target_os = "linux")]
+        "camera.filters" => g(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none"><circle cx="8" cy="5.5" r="3.4" stroke="black" stroke-width="1.35"/><circle cx="5.75" cy="9.75" r="3.4" stroke="black" stroke-width="1.35"/><circle cx="10.25" cy="9.75" r="3.4" stroke="black" stroke-width="1.35"/></svg>"#,
+        ),
         #[cfg(target_os = "linux")]
         other => return crate::icons_linux::glyph(other),
         #[cfg(not(target_os = "linux"))]
