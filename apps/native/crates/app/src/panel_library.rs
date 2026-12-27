@@ -1757,7 +1757,7 @@ pub mod linux_library {
                     c.muted,
                     window,
                 ))
-                .child(div().flex_1().min_w(px(0.)).child(field))
+                .child(div().flex_1().min_w(px(0.)).h_full().child(field))
         });
 
         let page_count = |option: Page| match option {

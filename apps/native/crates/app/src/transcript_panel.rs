@@ -853,7 +853,7 @@ fn render(
                         c.muted,
                         window,
                     ))
-                    .child(div().flex_1().min_w(px(0.)).child(search)),
+                    .child(div().flex_1().min_w(px(0.)).h_full().child(search)),
             ),
         )
         .child(list)

@@ -298,7 +298,6 @@ impl Render for KeyPrompt {
             ),
         };
         let focused = self.field.read(cx).is_editing_in(window);
-        let line_h = (tokens.typography.body * tokens.typography.dense_leading).ceil();
         let click_field = self.field.clone();
         let field_well = div()
             .w_full()
@@ -321,7 +320,7 @@ impl Render for KeyPrompt {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .h(px(line_h))
+                    .h_full()
                     .overflow_hidden()
                     .child(self.field.clone()),
             );

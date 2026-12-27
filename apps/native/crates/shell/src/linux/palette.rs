@@ -344,7 +344,7 @@ impl Palette {
                         div()
                             .flex_1()
                             .min_w(px(0.))
-                            .h(px((t.typography.body * t.typography.dense_leading).round()))
+                            .h_full()
                             .child(self.field.clone()),
                     ),
             )

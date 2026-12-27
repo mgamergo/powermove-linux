@@ -1766,10 +1766,6 @@ impl LinuxHome {
         let sort = self.controller.query.sort;
         let search_focused = self.search.read(cx).is_editing_in(window);
         let search_empty = self.controller.query.text.is_empty();
-        // TextInputView draws single-line text in the top `body * dense_leading`
-        // pixels of its box; clipping to that line height inside a flex-centred
-        // container centres the text cleanly in the 32px search pill.
-        let line_h = (t.typography.body * t.typography.dense_leading).ceil();
         let search_w = if sheet_width > 0. {
             (sheet_width - 520.).clamp(320., SEARCH_MAX_WIDTH)
         } else {
@@ -1807,7 +1803,7 @@ impl LinuxHome {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .h(px(line_h))
+                    .h_full()
                     .overflow_hidden()
                     .child(self.search.clone()),
             )

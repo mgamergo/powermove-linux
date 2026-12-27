@@ -770,7 +770,7 @@ impl Render for StoreWindow {
                 t.colors.muted,
                 window,
             ))
-            .child(div().flex_1().min_w(px(0.)).children(self.search.clone()));
+            .child(div().flex_1().min_w(px(0.)).h_full().children(self.search.clone()));
 
         let sidebar = div()
             .flex_none()

@@ -1270,7 +1270,13 @@ impl Render for TextInputView {
             .aria_value(self.public_text())
             .aria_disabled(self.disabled)
             .w_full()
-            .when(!multiline, |e| e.h(px(tokens.metrics.field)))
+            .when(!multiline, |e| {
+                e.h_full().min_h(if self.fill {
+                    px(tokens.metrics.field)
+                } else {
+                    line_height
+                })
+            })
             .when(multiline, |e| {
                 let lines = self
                     .line_count()
