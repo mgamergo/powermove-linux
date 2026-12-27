@@ -340,7 +340,13 @@ impl Palette {
                         t.colors.muted,
                         window,
                     ))
-                    .child(div().flex_1().min_w(px(0.)).child(self.field.clone())),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .h(px((t.typography.body * t.typography.dense_leading).round()))
+                            .child(self.field.clone()),
+                    ),
             )
             .child(
                 div()

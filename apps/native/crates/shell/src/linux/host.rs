@@ -744,6 +744,16 @@ impl Host {
                 .is_some_and(|p| p.hidden == Some(true))
     }
 
+    fn toolbar_order_key(&self, id: &str) -> usize {
+        let Some(order) = &self.toolbar.order else {
+            return usize::MAX;
+        };
+        order
+            .iter()
+            .position(|s| s == id || (s == "tools" && id.starts_with("tool")))
+            .unwrap_or(usize::MAX)
+    }
+
     fn measure_action(&self, id: &str, name: String, disabled: bool) -> AnyElement {
         let actions = self.toolbar_actions.clone();
         let key = id.to_owned();
@@ -806,6 +816,8 @@ impl Host {
             .gap(px(t.space.xs))
             .opacity(self.toolbar_ink.get());
 
+        let mut items: Vec<(&str, AnyElement)> = Vec::new();
+
         let home_cfg = toolbar.home.as_deref();
         let home_style = self
             .controls
@@ -832,7 +844,8 @@ impl Host {
             let home_group: SharedString = "toolbar-home".into();
             let hover_fill = home_style.hover_fill.unwrap_or(c.hover);
             let rest_ink = home_style.text_color.unwrap_or(c.secondary);
-            group = group.child(
+            items.push((
+                "home",
                 div()
                     .id("toolbar-home")
                     .group(home_group.clone())
@@ -886,8 +899,9 @@ impl Host {
                                 token: None,
                             });
                         })
-                    }),
-            );
+                    })
+                    .into_any_element(),
+            ));
         }
 
         let project_cfg = toolbar.project_title.as_deref();
@@ -909,7 +923,8 @@ impl Host {
             }
             let hover_fill = title_style.hover_fill.unwrap_or(c.hover);
             let text_ink = title_style.text_color.unwrap_or(c.text);
-            group = group.child(
+            items.push((
+                "projectTitle",
                 div()
                     .id("toolbar-project-title")
                     .relative()
@@ -964,10 +979,15 @@ impl Host {
                             host.borrow().project_menu(event.position().x.into());
                             cx.notify();
                         }
-                    })),
-            );
+                    }))
+                    .into_any_element(),
+            ));
         }
 
+        if toolbar.order.is_some() {
+            items.sort_by_key(|(id, _)| self.toolbar_order_key(id));
+        }
+        group = group.children(items.into_iter().map(|(_, el)| el));
         Some(group)
     }
 
@@ -980,7 +1000,7 @@ impl Host {
         let (c, m) = (&t.colors, &t.metrics);
         let toolbar = &self.toolbar;
         let state = self.menu_state.borrow();
-        let segments: Vec<&'static (&str, &str, &str)> =
+        let mut segments: Vec<&'static (&str, &str, &str)> =
             if let Some(custom_tools) = toolbar.effective_tool_segments() {
                 custom_tools
                     .iter()
@@ -991,6 +1011,9 @@ impl Host {
             };
         if segments.is_empty() {
             return None;
+        }
+        if toolbar.order.is_some() {
+            segments.sort_by_key(|(command, ..)| self.toolbar_order_key(command));
         }
         let variant = self.shape_variant.borrow();
         let mut capsule = div()
@@ -1118,6 +1141,7 @@ impl Host {
             .items_center()
             .gap(px(t.space.md))
             .opacity(self.toolbar_ink.get());
+        let mut right_items: Vec<(String, AnyElement)> = Vec::new();
 
         if on_project {
             for (i, item) in toolbar.custom_items.iter().enumerate() {
@@ -1180,7 +1204,8 @@ impl Host {
                     }
                     None => button.child(label.to_owned()),
                 };
-                right = right.child(
+                right_items.push((
+                    id.to_owned(),
                     button
                         .when(disabled, |b| b.opacity(0.4))
                         .when(!disabled, |b| {
@@ -1191,8 +1216,9 @@ impl Host {
                                     token: None,
                                 });
                             })
-                        }),
-                );
+                        })
+                        .into_any_element(),
+                ));
             }
 
             let export_style = self
@@ -1207,7 +1233,8 @@ impl Host {
                 let sender = self.commands.clone();
                 let fill = export_style.fill.unwrap_or(c.accent);
                 let text = export_style.text_color.unwrap_or(c.selected_text);
-                right = right.child(
+                right_items.push((
+                    "export".to_owned(),
                     div()
                         .id("toolbar-export")
                         .relative()
@@ -1244,23 +1271,13 @@ impl Host {
                                     token: None,
                                 });
                             })
-                        }),
-                );
+                        })
+                        .into_any_element(),
+                ));
             }
         }
 
-        let mut utility = div()
-            .id("toolbar-utility-capsule")
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(t.space.hair))
-            .p(px(t.space.hair))
-            .rounded_full()
-            .bg(rgb(c.fill))
-            .border_1()
-            .border_color(rgb(c.hairline));
-
+        let mut utility_items: Vec<(&str, AnyElement)> = Vec::new();
         if on_project && !self.toolbar_hidden("panelLibrary") {
             let panels_style =
                 self.controls
@@ -1272,7 +1289,8 @@ impl Host {
                 let hover_fill = panels_style.hover_fill.unwrap_or(c.hover);
                 let rest_ink = if active { c.text } else { c.secondary };
                 let group_name: SharedString = "toolbar-panels".into();
-                utility = utility.child(
+                utility_items.push((
+                    "panelLibrary",
                     div()
                         .id("toolbar-panels")
                         .group(group_name.clone())
@@ -1332,15 +1350,17 @@ impl Host {
                                     token: None,
                                 });
                             })
-                        }),
-                );
+                        })
+                        .into_any_element(),
+                ));
             }
         }
 
         // Settings is protected and always reachable from the top bar.
         let settings_sender = self.commands.clone();
         let settings_group: SharedString = "toolbar-settings".into();
-        utility = utility.child(
+        utility_items.push((
+            "settings",
             div()
                 .id("toolbar-settings")
                 .group(settings_group.clone())
@@ -1391,10 +1411,47 @@ impl Host {
                         args: vec![],
                         token: None,
                     });
-                }),
-        );
+                })
+                .into_any_element(),
+        ));
 
-        right.child(utility)
+        if toolbar.order.is_some() {
+            for (id, btn) in utility_items {
+                right_items.push((
+                    id.to_owned(),
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .p(px(t.space.hair))
+                        .rounded_full()
+                        .bg(rgb(c.fill))
+                        .border_1()
+                        .border_color(rgb(c.hairline))
+                        .child(btn)
+                        .into_any_element(),
+                ));
+            }
+            right_items.sort_by_key(|(id, _)| self.toolbar_order_key(id));
+            right = right.children(right_items.into_iter().map(|(_, el)| el));
+            right
+        } else {
+            let utility = div()
+                .id("toolbar-utility-capsule")
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(t.space.hair))
+                .p(px(t.space.hair))
+                .rounded_full()
+                .bg(rgb(c.fill))
+                .border_1()
+                .border_color(rgb(c.hairline))
+                .children(utility_items.into_iter().map(|(_, el)| el));
+            right
+                .children(right_items.into_iter().map(|(_, el)| el))
+                .child(utility)
+        }
     }
 
     pub(crate) fn chrome(&self, window: &Window, cx: &mut Context<Editor>) -> Div {

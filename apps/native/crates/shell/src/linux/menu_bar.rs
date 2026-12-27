@@ -40,6 +40,8 @@ pub struct MenuBar {
     keymap_revision: u64,
     open: MenuOpen,
     collapsed: Rc<Cell<bool>>,
+    last_collapsed: bool,
+    popup_bounds: Rc<RefCell<Vec<Bounds<Pixels>>>>,
     available: Rc<Available>,
     checked: Option<Rc<Checked>>,
     dispatch: Rc<Dispatch>,
@@ -181,6 +183,8 @@ impl MenuBar {
             keymap_revision: keymap::revision(),
             open: MenuOpen::None,
             collapsed: Rc::new(Cell::new(false)),
+            last_collapsed: false,
+            popup_bounds: Rc::default(),
             available: Rc::new(available),
             checked: None,
             dispatch: Rc::new(dispatch),
@@ -196,7 +200,21 @@ impl MenuBar {
     }
 
     pub(crate) fn set_collapsed_flag(&mut self, collapsed: Rc<Cell<bool>>) {
+        self.last_collapsed = collapsed.get();
         self.collapsed = collapsed;
+    }
+
+    fn record_popup_bounds(&self) -> AnyElement {
+        let rects = self.popup_bounds.clone();
+        canvas(
+            |_, _, _| (),
+            move |bounds, _, _, _| {
+                rects.borrow_mut().push(bounds);
+            },
+        )
+        .absolute()
+        .inset_0()
+        .into_any_element()
     }
 
     /// Re-read menu shortcuts after Settings changes the person's keymap.
@@ -362,6 +380,8 @@ impl MenuBar {
         div()
             .id(id)
             .role(Role::Menu)
+            .relative()
+            .child(self.record_popup_bounds())
             .overflow_y_scroll()
             .max_h(max_height)
             .min_w(px(t.metrics.column_least + t.space.xl))
@@ -480,7 +500,7 @@ impl MenuBar {
                                                 cx,
                                             ),
                                         ))
-                                        .priority(2),
+                                        .priority(3),
                                     ),
                             )
                         });
@@ -566,20 +586,22 @@ impl MenuBar {
                             .tab_stop(true)
                             .hover_style(|s| s.bg(rgb(t.colors.selected_fill)))
                             .focus_visible_style(|s| s.bg(rgb(t.colors.selected_fill)))
-                            .on_hover(cx.listener(move |bar, hovered: &bool, _, cx| {
-                                if *hovered {
-                                    match &mut bar.open {
-                                        MenuOpen::Top { submenu, .. }
-                                        | MenuOpen::Collapsed { submenu, .. }
-                                            if submenu.is_some() =>
-                                        {
-                                            *submenu = None;
-                                            cx.notify();
+                            .when(submenu.is_some(), |row| {
+                                row.on_hover(cx.listener(move |bar, hovered: &bool, _, cx| {
+                                    if *hovered {
+                                        match &mut bar.open {
+                                            MenuOpen::Top { submenu, .. }
+                                            | MenuOpen::Collapsed { submenu, .. }
+                                                if submenu.is_some() =>
+                                            {
+                                                *submenu = None;
+                                                cx.notify();
+                                            }
+                                            _ => {}
                                         }
-                                        _ => {}
                                     }
-                                }
-                            }))
+                                }))
+                            })
                             .on_click(cx.listener(move |bar, _, window, cx| {
                                 bar.dismiss(cx);
                                 dispatch(&item, window, cx);
@@ -598,7 +620,15 @@ impl MenuBar {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         self.render_items("desktop-menu", items, Some(open_submenu), t, window, cx)
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+            .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                if this
+                    .popup_bounds
+                    .borrow()
+                    .iter()
+                    .any(|bounds| bounds.contains(&event.position))
+                {
+                    return;
+                }
                 this.dismiss(cx);
             }))
     }
@@ -618,6 +648,8 @@ impl MenuBar {
         div()
             .id("desktop-collapsed-menu")
             .role(Role::Menu)
+            .relative()
+            .child(self.record_popup_bounds())
             .min_w(px(t.metrics.toolbar_title_width + t.space.xxl))
             .p(px(inset))
             .corner(t, radius)
@@ -627,7 +659,15 @@ impl MenuBar {
             .elevated(t, Elevation::Menu)
             .font_family(pm_design::TEXT_FONT)
             .text_size(px(t.typography.body))
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+            .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                if this
+                    .popup_bounds
+                    .borrow()
+                    .iter()
+                    .any(|bounds| bounds.contains(&event.position))
+                {
+                    return;
+                }
                 this.dismiss(cx);
             }))
             .children(self.menus.iter().enumerate().map(|(index, (name, items))| {
@@ -692,7 +732,14 @@ impl MenuBar {
 impl Render for MenuBar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = crate::scale();
-        if self.collapsed.get() {
+        self.popup_bounds.borrow_mut().clear();
+        let collapsed = self.collapsed.get();
+        if collapsed != self.last_collapsed {
+            self.last_collapsed = collapsed;
+            self.clipboard_watch = self.clipboard_watch.wrapping_add(1);
+            self.open = MenuOpen::None;
+        }
+        if collapsed {
             let (open, open_menu, open_submenu) = match self.open {
                 MenuOpen::Collapsed { menu, submenu } => (true, menu, submenu),
                 MenuOpen::Top { menu, submenu } => (true, Some(menu), submenu),
