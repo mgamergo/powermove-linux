@@ -1587,11 +1587,21 @@ impl Controller {
             .builtins
             .headers
             .entry(id.into())
-            .or_insert_with(|| cx.new(|cx| crate::v4_view::HeaderView::new(view, cx)))
+            .or_insert_with(|| cx.new(|cx| crate::v4_view::HeaderView::new(view.clone(), cx)))
             .clone();
         header.update(cx, |h, cx| h.set_tabbed(tabbed, cx));
+        let viewer_time = (id == "viewer").then(|| crate::viewer2::live_timecode_overlay(self, view, cx));
         if tabbed {
-            return Some(div().flex().flex_none().h_full().child(header).into_any_element());
+            return Some(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_none()
+                    .h_full()
+                    .child(header)
+                    .children(viewer_time)
+                    .into_any_element(),
+            );
         }
         let agent_pad = (id == "agent").then(|| {
             let m = self.host.borrow().tokens.metrics;
@@ -1599,9 +1609,12 @@ impl Controller {
         });
         Some(
             div()
+                .relative()
                 .w_full()
+                .h_full()
                 .when_some(agent_pad, |d, (left, right)| d.pl(px(left)).pr(px(right)))
-                .child(header.cached(StyleRefinement::default().w_full()))
+                .child(header.cached(StyleRefinement::default().w_full().h_full()))
+                .children(viewer_time)
                 .into_any_element(),
         )
     }

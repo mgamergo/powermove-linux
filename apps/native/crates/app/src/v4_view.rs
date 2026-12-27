@@ -3698,6 +3698,21 @@ impl SurfaceView {
         (time.left() + width <= right.min(transport.right()) && time.size.height > px(0.))
             .then_some(time)
     }
+    /// While the viewer bar's timecode slot is mounted with empty text during
+    /// playback on Linux, return its painted bounds for the live clock overlay.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn empty_viewer_time_bounds(&self) -> Option<Bounds<Pixels>> {
+        let &id = self.prepared.semantics.get("viewer.time")?;
+        let node = self.prepared.node(id)?;
+        if node.hidden || self.hidden.contains(&id) {
+            return None;
+        }
+        if !self.shown_text(id, 2).trim().is_empty() {
+            return None;
+        }
+        let bounds = self.anchor_bounds(id)?;
+        (bounds.size.width > px(0.)).then_some(bounds)
+    }
 
     /// Enabled menu buttons in this surface, in the same coordinates as its anchors.
     pub fn other_menu_triggers(&self, anchor: Id) -> Vec<pm_shell::layout::Rect> {
@@ -5842,6 +5857,10 @@ impl SurfaceView {
                 pad_x
             };
             element = element.min_w(width + extra);
+            #[cfg(target_os = "linux")]
+            if node.semantic.as_deref() == Some("viewer.time") {
+                element = element.min_h(text.line_height_in_pixels(window.rem_size()));
+            }
         }
         if let Some((labels, room)) = &node.fits_labels {
             let mut text = window.text_style();

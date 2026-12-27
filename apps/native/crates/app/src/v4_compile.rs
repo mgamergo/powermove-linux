@@ -723,6 +723,10 @@ impl Prepared {
         if let Some((time, transport)) = timeline_time {
             anchors.extend([time, transport]);
         }
+        #[cfg(target_os = "linux")]
+        if let Some(&viewer_time) = semantics.get("viewer.time") {
+            anchors.insert(viewer_time);
+        }
         let header = header(&surface);
         let quotes = if spec.agent_surface {
             crate::v4_quote::Sources::of(&surface, &nodes)

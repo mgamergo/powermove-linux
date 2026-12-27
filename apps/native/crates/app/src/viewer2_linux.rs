@@ -773,6 +773,68 @@ pub(crate) fn panel(
     )
 }
 
+/// Paints the live playback timecode into the Viewer header's `viewer.time`
+/// slot while the panel clears its text during playback. Reads the controller's
+/// playback clock directly without re-rendering the panel.
+pub(crate) fn live_timecode_overlay(
+    controller: &Controller,
+    view: Entity<crate::v4_view::SurfaceView>,
+    cx: &Context<Controller>,
+) -> AnyElement {
+    let tokens = controller.host.borrow().tokens().panel("viewer");
+    let controller_entity = cx.weak_entity();
+    let viewer_view = view.downgrade();
+    canvas(
+        move |_, _, cx| {
+            let controller = controller_entity.upgrade()?;
+            let view = viewer_view.upgrade()?;
+            let slot = view.read(cx).empty_viewer_time_bounds()?;
+            let c = controller.read(cx);
+            let time = c.time().clamp(0., c.duration().max(0.));
+            let fps = c.rate.to_f64().max(1.);
+            Some((slot, crate::timecode::timecode(time, fps)))
+        },
+        move |bounds, data, window, cx| {
+            let Some((slot, tc)) = data else { return };
+            let mut style = window.text_style();
+            style.font_family = pm_design::TEXT_FONT.into();
+            style.font_size = px(tokens.typography.timecode).into();
+            style.font_weight = FontWeight(tokens.typography.medium_weight);
+            style.font_features = FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)]));
+            style.color = rgb_to_hsla(rgb(tokens.colors.text));
+            let font_size = style.font_size.to_pixels(window.rem_size());
+            let run = style.to_run(tc.len());
+            let line = window.text_system().shape_line(tc.into(), font_size, &[run]);
+            let line_h = style.line_height_in_pixels(window.rem_size());
+            let y = slot.origin.y + (slot.size.height - line_h) * 0.5;
+            let mut paint = |window: &mut Window| {
+                let _ = line.paint(
+                    point(slot.origin.x, y),
+                    line_h,
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
+            };
+            if bounds.size.width > px(0.) && bounds.size.height > px(0.) {
+                window.with_content_mask(
+                    Some(ContentMask {
+                        bounds,
+                        ..Default::default()
+                    }),
+                    paint,
+                );
+            } else {
+                paint(window);
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
+    .into_any_element()
+}
+
 /// Compile-time use of the neutral surface contract the fanout implements.
 pub(crate) fn surface_contract(
     surface: &crate::linux::viewer::ViewerSurfaceFanout,
