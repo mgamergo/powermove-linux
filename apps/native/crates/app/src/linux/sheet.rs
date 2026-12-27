@@ -13,9 +13,44 @@ use crate::seams::window::WindowRef;
 use crate::surfaces::dialog_model::Surface;
 use crate::surfaces::sheet_layout::SheetLayout;
 use gpui::{prelude::*, *};
+use pm_design::{Elevation, Text};
+use pm_shell::kit::{self, Button as KitButton, Kit, Recipes, editing_edge, ink, well_edge};
+use pm_shell::motion::Motion;
+use pm_shell::symbol::Weight;
 use pm_shell::text_input::{Edit as FieldEdit, TextInputKind, TextInputView as Field};
 use std::collections::BTreeMap;
 use std::{cell::RefCell, rc::Rc};
+
+fn checkmark_icon(size: f32, color: u32) -> Div {
+    div().flex_none().size(px(size)).child(
+        canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                let w = f32::from(bounds.size.width);
+                let h = f32::from(bounds.size.height);
+                let at = |x: f32, y: f32| bounds.origin + point(px(x * w), px(y * h));
+                let mut path = PathBuilder::stroke(px(1.6));
+                path.move_to(at(0.18, 0.52));
+                path.line_to(at(0.42, 0.76));
+                path.line_to(at(0.84, 0.24));
+                if let Ok(built) = path.build() {
+                    window.paint_path(built, rgb(color));
+                }
+            },
+        )
+        .size_full(),
+    )
+}
+
+fn linux_copy(text: &str) -> String {
+    let text = text
+        .replace("Show in Finder", "Show in Files")
+        .replace("in Finder", "in Files")
+        .replace("Finder", "Files")
+        .replace("on this Mac", "on this computer")
+        .replace("this Mac", "this computer");
+    pm_shell::strings::key_names(&text).into_owned()
+}
 
 #[derive(Clone)]
 struct SheetState {
@@ -542,6 +577,7 @@ impl SheetHost for LinuxSheetHost {
 pub struct SheetPresenter {
     registry: Rc<RefCell<SheetRegistry>>,
     tokens: pm_design::Tokens,
+    motion: Motion<u64>,
     fields: BTreeMap<String, FieldSlot>,
     focus_handles: BTreeMap<String, FocusHandle>,
     focus_order: Vec<(String, FocusHandle)>,
@@ -559,6 +595,7 @@ impl SheetPresenter {
         Self {
             registry,
             tokens,
+            motion: Motion::default(),
             fields: BTreeMap::new(),
             focus_handles: BTreeMap::new(),
             focus_order: Vec::new(),
@@ -566,6 +603,10 @@ impl SheetPresenter {
             popup: None,
             colour: None,
         }
+    }
+
+    fn motion(&mut self) -> &mut Motion<u64> {
+        &mut self.motion
     }
 
     /// Draws the sheet, and the fields it already has, in `tokens`.
@@ -929,16 +970,26 @@ impl SheetPresenter {
             .flex()
             .items_center()
             .min_h(px(layout.row as f32))
-            .gap(px(layout.gap as f32))
+            .py(px(tokens.space.sm))
+            .gap(px(tokens.space.lg))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .text_color(rgb(tokens.colors.secondary))
-                    .child(label.to_owned()),
+                    .text_role(tokens, Text::Body)
+                    .text_color(rgb(tokens.colors.text))
+                    .child(linux_copy(label)),
             )
-            .child(control);
+            .child(
+                div()
+                    .w(px(layout.value_column as f32))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .child(control),
+            );
         if let Some((note, note_rgb, reserve)) = note {
+            let note = linux_copy(&note);
             let reserved = reserve.as_deref().unwrap_or(&note);
             let lines = reserved
                 .split('\n')
@@ -947,6 +998,7 @@ impl SheetPresenter {
             return div()
                 .flex()
                 .flex_col()
+                .pb(px(tokens.space.xs))
                 .child(row)
                 .child(
                     div()
@@ -955,7 +1007,7 @@ impl SheetPresenter {
                         .min_h(px(lines
                             * tokens.typography.body
                             * tokens.typography.dense_leading))
-                        .text_size(px(tokens.typography.body))
+                        .text_role(tokens, Text::Caption)
                         .text_color(rgb(note_rgb))
                         .child(note),
                 )
@@ -964,12 +1016,50 @@ impl SheetPresenter {
         row.into_any_element()
     }
 
-    fn field_element(field: Entity<Field>, width: f64) -> Div {
-        div().w(px(width as f32)).child(field)
+    fn field_well(
+        &self,
+        field: Entity<Field>,
+        enabled: bool,
+        window: &Window,
+        cx: &App,
+    ) -> Div {
+        let t = &self.tokens;
+        let focused = field.read(cx).is_editing_in(window);
+        let line_h = (t.typography.body * t.typography.dense_leading).ceil();
+        let click_field = field.clone();
+        div()
+            .w_full()
+            .h(px(t.metrics.control))
+            .px(px(t.space.md))
+            .flex()
+            .items_center()
+            .rounded(px(t.radius.sm))
+            .bg(rgb(t.colors.field))
+            .shadow(if focused {
+                editing_edge(t)
+            } else {
+                well_edge(t)
+            })
+            .when(!enabled, |d| d.opacity(0.45))
+            .when(enabled, |d| {
+                d.cursor_text().on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    click_field.update(cx, |f, cx| f.focus_input(window, cx));
+                })
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(line_h))
+                    .overflow_hidden()
+                    .child(field),
+            )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn popup_control(
         &mut self,
+        kit: &Kit,
         sheet: SheetId,
         id: &str,
         label: &str,
@@ -981,7 +1071,6 @@ impl SheetPresenter {
     ) -> AnyElement {
         let tokens = self.tokens.clone();
         let tokens = &tokens;
-        let radius = tokens.radius.md;
         let selected_label = items
             .get(selected)
             .filter(|item| !item.is_empty())
@@ -996,28 +1085,42 @@ impl SheetPresenter {
             None
         };
         let popup_id = id.to_owned();
+        let (ring, ring_w, _) = tokens.focus_ring();
         let mut control = div()
             .id(format!("sheet-popup-{id}"))
             .debug_selector(|| format!("sheet-popup-{id}"))
+            .role(Role::Button)
             .aria_label(label.to_owned())
             .relative()
-            .w(px(width as f32))
+            .w_full()
             .h(px(tokens.metrics.control))
-            .px(px(tokens.space.sm))
+            .px(px(tokens.space.md))
             .flex()
             .items_center()
             .justify_between()
-            .rounded(px(radius))
+            .gap(px(tokens.space.sm))
+            .rounded(px(tokens.radius.sm))
             .bg(rgb(tokens.colors.field))
+            .shadow(well_edge(tokens))
+            .text_role(tokens, Text::Body)
             .text_color(rgb(if enabled {
                 tokens.colors.text
             } else {
                 tokens.colors.muted
             }))
-            .child(selected_label)
-            .child("⌄");
+            .when(!enabled, |d| d.opacity(0.45))
+            .child(div().flex_1().min_w_0().truncate().child(selected_label))
+            .child(kit.symbol(
+                "chevron.down",
+                tokens.metrics.symbol_inline - 2.,
+                Weight::Medium,
+                tokens.colors.muted,
+            ));
         if enabled {
-            control = control.cursor_pointer();
+            control = control
+                .cursor_pointer()
+                .hover_style(|s| s.bg(rgb(tokens.colors.hover)))
+                .focus_visible_style(move |s| s.border(px(ring_w)).border_color(rgb(ring)));
             if let Some(focus) = focus {
                 control = control.track_focus(&focus);
             }
@@ -1032,53 +1135,63 @@ impl SheetPresenter {
             }));
         }
         if open {
-            let radius = tokens.radius.lg;
-            let inset = tokens.space.xs;
+            let row_radius = tokens.radius.nested(tokens.radius.lg, tokens.space.xs);
             let menu_id = id.to_owned();
             control = control.child(
-                div().absolute().top(relative(1.)).right_0().child(
+                div().absolute().top(px(tokens.metrics.control + tokens.space.xs)).right_0().child(
                     deferred(
                         anchored().snap_to_window().child(
-                            div()
+                            kit.menu()
                                 .id(format!("sheet-popup-menu-{id}"))
                                 .role(Role::Menu)
-                                .p(px(inset))
-                                .rounded(px(radius))
-                                .bg(rgb(tokens.colors.floating))
-                                .shadow(pm_shell::kit::shadows(tokens, pm_design::Elevation::Menu))
                                 .min_w(px(width as f32))
                                 .max_h(px(320.))
                                 .overflow_y_scroll()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_mouse_down_out(cx.listener(|view, _, _, cx| {
                                     view.popup = None;
                                     cx.notify();
                                 }))
                                 .children(items.iter().enumerate().map(|(index, item)| {
                                     if item.is_empty() {
-                                        return div()
-                                            .h(px(1.))
-                                            .mx(px(tokens.space.xs))
+                                        return kit
+                                            .separator()
+                                            .mx(px(tokens.space.sm))
                                             .my(px(tokens.space.xs))
-                                            .bg(rgb(tokens.colors.separator))
                                             .into_any_element();
                                     }
                                     let row_id = menu_id.clone();
-                                    div()
-                                        .id(index)
-                                        .role(Role::MenuItem)
-                                        .px(px(tokens.space.sm))
-                                        .h(px(tokens.metrics.menu_row))
+                                    let k = kit::key(&format!("sheet-popup-{id}-{index}"));
+                                    let is_selected = index == selected;
+                                    let row = div()
+                                        .id(format!("sheet-popup-item-{id}-{index}"))
+                                        .relative()
                                         .flex()
+                                        .flex_none()
                                         .items_center()
-                                        .rounded(px(tokens.radius.nested(radius, inset)))
-                                        .text_color(rgb(if index == selected {
-                                            tokens.colors.accent_text
-                                        } else {
-                                            tokens.colors.text
-                                        }))
-                                        .child(item.clone())
+                                        .gap(px(tokens.space.sm))
+                                        .h(px(tokens.metrics.row))
+                                        .pl(px(tokens.space.sm))
+                                        .pr(px(tokens.space.md))
+                                        .rounded(px(row_radius))
+                                        .role(Role::MenuItem)
+                                        .aria_label(item.clone())
                                         .cursor_pointer()
-                                        .hover_style(|style| style.bg(rgb(tokens.colors.hover)))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_none()
+                                                .items_center()
+                                                .justify_center()
+                                                .w(px(tokens.metrics.symbol_inline))
+                                                .when(is_selected, |d| {
+                                                    d.child(checkmark_icon(
+                                                        tokens.metrics.symbol_inline,
+                                                        tokens.colors.text,
+                                                    ))
+                                                }),
+                                        )
+                                        .child(div().flex_1().min_w_0().truncate().child(item.clone()))
                                         .on_click(cx.listener(move |view, _, _, cx| {
                                             cx.stop_propagation();
                                             view.popup = None;
@@ -1094,8 +1207,8 @@ impl SheetPresenter {
                                                     .send(SheetEvent::Action(row_id.clone()));
                                             }
                                             cx.notify();
-                                        }))
-                                        .into_any_element()
+                                        }));
+                                    kit.wash(row, k, row_radius).into_any_element()
                                 })),
                         ),
                     )
@@ -1106,111 +1219,118 @@ impl SheetPresenter {
         control.into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn button_element(
         &self,
+        kit: &Kit,
         sheet: SheetId,
         spec: &crate::seams::sheet::SheetButtonSpec,
         enabled: bool,
         focus: Option<&FocusHandle>,
-        window: &Window,
+        leading_destructive: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let spec = spec.clone();
         let tokens = &self.tokens;
         let action = spec.id.clone();
-        let default = spec.default;
-        let minimum = if spec.toggle {
-            tokens.metrics.control
-        } else {
-            80.
-        };
-        div()
-            .id(format!("sheet-button-{}", spec.id))
-            .debug_selector(|| format!("sheet-button-{}", spec.id))
-            .role(Role::Button)
-            .aria_label(if spec.label.is_empty() {
-                SharedString::from(
-                    spec.accessibility_label
-                        .clone()
-                        .unwrap_or_else(|| spec.id.clone()),
-                )
-            } else {
-                SharedString::from(spec.label.clone())
-            })
-            .flex()
-            .items_center()
-            .justify_center()
-            .h(px(tokens.metrics.control))
-            .min_w(px(minimum))
-            .px(px(tokens.space.md))
-            .rounded(px(tokens.radius.md))
-            .bg(rgb(if default {
-                tokens.colors.accent
-            } else {
-                tokens.colors.fill
-            }))
-            .text_color(rgb(if !enabled {
-                tokens.colors.muted
-            } else if default {
-                tokens.colors.selected_text
-            } else {
-                tokens.colors.text
-            }))
-            .child(if spec.id == "link" {
-                let linked = self
-                    .active()
-                    .and_then(|(_, state)| state.borrow().toggles.get(&spec.id).copied())
-                    .unwrap_or(spec.selected);
-                pm_shell::symbol::symbol(
-                    "link",
-                    tokens.metrics.symbol_panel,
-                    pm_shell::symbol::Weight::Regular,
-                    if linked && enabled {
-                        tokens.colors.text
-                    } else {
-                        tokens.colors.muted
-                    },
-                    window,
-                )
-            } else {
-                spec.label.clone().into_any_element()
-            })
-            .when(enabled, |button| {
-                let button = button.cursor_pointer();
-                let button = if let Some(focus) = focus {
-                    button.track_focus(focus)
-                } else {
+        let (ring, ring_w, _) = tokens.focus_ring();
+        if spec.id == "link" {
+            let linked = self
+                .active()
+                .and_then(|(_, state)| state.borrow().toggles.get(&spec.id).copied())
+                .unwrap_or(spec.selected);
+            let label = spec
+                .tooltip
+                .clone()
+                .or_else(|| spec.accessibility_label.clone())
+                .unwrap_or_else(|| "Lock aspect ratio".into());
+            let btn = kit
+                .icon_button(format!("sheet-button-{}", spec.id), "link", label, linked)
+                .debug_selector(|| format!("sheet-button-{}", spec.id));
+            return btn
+                .when(!enabled, |d| d.opacity(0.45))
+                .when(enabled, |button| {
                     button
-                };
-                button
-                    .hover_style(|style| {
-                        style.bg(rgb(if default {
-                            tokens.colors.accent
-                        } else {
-                            tokens.colors.fill_strong
+                        .cursor_pointer()
+                        .when_some(focus, |b, f| b.track_focus(f))
+                        .focus_visible_style(move |s| {
+                            s.border(px(ring_w)).border_color(rgb(ring))
+                        })
+                        .on_key_down(|event: &KeyDownEvent, _, cx| {
+                            if matches!(event.keystroke.key.as_str(), "enter" | "space")
+                                && !event.keystroke.modifiers.modified()
+                            {
+                                cx.stop_propagation();
+                            }
+                        })
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            cx.stop_propagation();
+                            if let Some(state) = view.registry.borrow().sheets.get(&sheet).cloned() {
+                                let mut state = state.borrow_mut();
+                                let selected = !state
+                                    .toggles
+                                    .get(&spec.id)
+                                    .copied()
+                                    .unwrap_or(spec.selected);
+                                state.toggles.insert(spec.id.clone(), selected);
+                            }
+                            Self::send_action(&view.registry, sheet, &action);
+                            cx.notify();
                         }))
-                    })
-                    .on_click(cx.listener(move |view, _, _, cx| {
+                });
+        }
+        let kind = if spec.default {
+            KitButton::Primary
+        } else if leading_destructive {
+            KitButton::Destructive
+        } else {
+            KitButton::Neutral
+        };
+        let label = linux_copy(&spec.label);
+        kit.button(
+            format!("sheet-button-{}", spec.id),
+            label,
+            kind,
+            None,
+            None,
+        )
+        .debug_selector(|| format!("sheet-button-{}", spec.id))
+        .min_w(px(76.))
+        .when(!enabled, |d| d.opacity(0.45))
+        .when(enabled, |button| {
+            button
+                .cursor_pointer()
+                .when_some(focus, |b, f| b.track_focus(f))
+                .focus_visible_style(move |s| s.border(px(ring_w)).border_color(rgb(ring)))
+                .on_key_down(|event: &KeyDownEvent, _, cx| {
+                    if matches!(event.keystroke.key.as_str(), "enter" | "space")
+                        && !event.keystroke.modifiers.modified()
+                    {
                         cx.stop_propagation();
-                        if spec.toggle
-                            && let Some(state) = view.registry.borrow().sheets.get(&sheet).cloned()
-                        {
-                            let mut state = state.borrow_mut();
-                            let selected = !state
-                                .toggles
-                                .get(&spec.id)
-                                .copied()
-                                .unwrap_or(spec.selected);
-                            state.toggles.insert(spec.id.clone(), selected);
-                        }
-                        Self::send_action(&view.registry, sheet, &action);
-                        cx.notify();
-                    }))
-            })
+                    }
+                })
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    cx.stop_propagation();
+                    if spec.toggle
+                        && let Some(state) = view.registry.borrow().sheets.get(&sheet).cloned()
+                    {
+                        let mut state = state.borrow_mut();
+                        let selected = !state
+                            .toggles
+                            .get(&spec.id)
+                            .copied()
+                            .unwrap_or(spec.selected);
+                        state.toggles.insert(spec.id.clone(), selected);
+                    }
+                    Self::send_action(&view.registry, sheet, &action);
+                    cx.notify();
+                }))
+        })
     }
 
     fn render_rows(
         &mut self,
+        kit: &Kit,
         sheet: SheetId,
         state: &SheetState,
         layout: SheetLayout,
@@ -1236,6 +1356,7 @@ impl SheetPresenter {
                     if enabled {
                         self.register_focus(&row.id, field.read(cx).focus.clone());
                     }
+                    let well = self.field_well(field, enabled, window, cx);
                     let note = self.note_text(state, &row.id, row.note.as_ref());
                     rows.push(
                         div()
@@ -1243,7 +1364,7 @@ impl SheetPresenter {
                             .child(self.row_frame(
                                 &row.id,
                                 &row.label,
-                                Self::field_element(field, layout.text_width()).into_any_element(),
+                                well.into_any_element(),
                                 note,
                                 layout,
                             ))
@@ -1266,18 +1387,24 @@ impl SheetPresenter {
                     if enabled {
                         self.register_focus(&row.id, field.read(cx).focus.clone());
                     }
+                    let well = self.field_well(field, enabled, window, cx);
                     let tokens = &self.tokens;
                     let control = div()
+                        .w_full()
                         .flex()
                         .items_center()
-                        .gap(px(tokens.space.xs))
-                        .child(Self::field_element(field, layout.number_width()))
-                        .child(
-                            div()
-                                .w(px((layout.value_column - layout.number_width()) as f32))
-                                .text_color(rgb(tokens.colors.muted))
-                                .child(row.unit.clone()),
-                        )
+                        .gap(px(tokens.space.md))
+                        .child(div().flex_1().min_w_0().child(well))
+                        .when(!row.unit.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .flex_none()
+                                    .w(px(tokens.metrics.control + tokens.space.xs))
+                                    .text_role(tokens, Text::Caption)
+                                    .text_color(rgb(tokens.colors.muted))
+                                    .child(row.unit.clone()),
+                            )
+                        })
                         .into_any_element();
                     let note = self.note_text(state, &row.id, row.note.as_ref());
                     rows.push(
@@ -1286,10 +1413,6 @@ impl SheetPresenter {
                     );
                 }
                 SheetRowSpec::Pair(row) => {
-                    let (space, muted, control_width) = {
-                        let tokens = &self.tokens;
-                        (tokens.space.xs, tokens.colors.muted, tokens.metrics.control)
-                    };
                     let first_value = state.text.get(&row.first.id).cloned().unwrap_or_default();
                     let second_value = state.text.get(&row.second.id).cloned().unwrap_or_default();
                     let enabled = state
@@ -1321,13 +1444,23 @@ impl SheetPresenter {
                         self.register_focus(&row.first.id, first.read(cx).focus.clone());
                         self.register_focus(&row.second.id, second.read(cx).focus.clone());
                     }
+                    let first_well = self.field_well(first, enabled, window, cx);
+                    let second_well = self.field_well(second, enabled, window, cx);
+                    let tokens = self.tokens.clone();
                     let mut pair = div()
+                        .w_full()
                         .flex()
                         .items_center()
-                        .gap(px(space))
-                        .child(Self::field_element(first, layout.number_width()))
-                        .child(div().text_color(rgb(muted)).child("×"))
-                        .child(Self::field_element(second, layout.number_width()));
+                        .gap(px(tokens.space.sm))
+                        .child(div().flex_1().min_w_0().child(first_well))
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_role(&tokens, Text::Caption)
+                                .text_color(rgb(tokens.colors.muted))
+                                .child("×"),
+                        )
+                        .child(div().flex_1().min_w_0().child(second_well));
                     if let Some(button) = &row.trailing_button {
                         let enabled = state
                             .enabled
@@ -1341,19 +1474,31 @@ impl SheetPresenter {
                         } else {
                             None
                         };
-                        pair =
-                            pair.child(div().w(px(control_width)).flex().justify_center().child(
-                                self.button_element(
+                        pair = pair.child(
+                            div()
+                                .flex_none()
+                                .w(px(tokens.metrics.control + tokens.space.xs))
+                                .flex()
+                                .justify_end()
+                                .child(self.button_element(
+                                    kit,
                                     sheet,
                                     button,
                                     enabled,
                                     focus.as_ref(),
-                                    window,
+                                    false,
                                     cx,
-                                ),
-                            ));
+                                )),
+                        );
                     } else if !row.unit.is_empty() {
-                        pair = pair.child(div().text_color(rgb(muted)).child(row.unit.clone()));
+                        pair = pair.child(
+                            div()
+                                .flex_none()
+                                .w(px(tokens.metrics.control + tokens.space.xs))
+                                .text_role(&tokens, Text::Caption)
+                                .text_color(rgb(tokens.colors.muted))
+                                .child(row.unit.clone()),
+                        );
                     }
                     let note = self.note_text(state, &row.first.id, row.note.as_ref());
                     rows.push(
@@ -1382,16 +1527,33 @@ impl SheetPresenter {
                         cx,
                     );
                     self.register_focus(&row.id, field.read(cx).focus.clone());
+                    let focused = field.read(cx).is_editing_in(window);
+                    let tokens = &self.tokens;
                     let mut editor = div()
                         .id(format!("sheet-row-{}", row.id))
                         .debug_selector(|| format!("sheet-row-{}", row.id))
                         .w_full()
+                        .py(px(tokens.space.sm))
                         .flex()
                         .flex_col()
-                        .child(div().w_full().child(field));
+                        .child(
+                            div()
+                                .w_full()
+                                .p(px(tokens.space.md))
+                                .rounded(px(tokens.radius.md))
+                                .bg(rgb(tokens.colors.field))
+                                .shadow(if focused {
+                                    editing_edge(tokens)
+                                } else {
+                                    well_edge(tokens)
+                                })
+                                .font_family(pm_design::MONO_FONT)
+                                .child(field),
+                        );
                     if let Some((note, note_rgb, reserve)) =
                         self.note_text(state, &row.id, row.note.as_ref())
                     {
+                        let note = linux_copy(&note);
                         let reserved = reserve.as_deref().unwrap_or(&note);
                         let lines = reserved
                             .split('\n')
@@ -1404,8 +1566,8 @@ impl SheetPresenter {
                                 .min_h(px(lines
                                     * self.tokens.typography.body
                                     * self.tokens.typography.dense_leading))
-                                .pt(px(self.tokens.space.xs))
-                                .text_size(px(self.tokens.typography.body))
+                                .pt(px(self.tokens.space.sm))
+                                .text_role(&self.tokens, Text::Caption)
                                 .text_color(rgb(note_rgb))
                                 .child(note),
                         );
@@ -1421,9 +1583,9 @@ impl SheetPresenter {
                                 .id(format!("sheet-help-{}", row.id))
                                 .debug_selector(|| format!("sheet-help-{}", row.id))
                                 .pt(px(self.tokens.space.xs))
-                                .text_size(px(self.tokens.typography.minimum))
+                                .text_role(&self.tokens, Text::Caption)
                                 .text_color(rgb(help_rgb))
-                                .child(help.text.clone()),
+                                .child(linux_copy(&help.text)),
                         );
                     }
                     rows.push(div().relative().child(editor).into_any_element());
@@ -1432,13 +1594,14 @@ impl SheetPresenter {
                     let selected = state.popups.get(&row.id).copied().unwrap_or(row.selected);
                     let enabled = state.enabled.get(&row.id).copied().unwrap_or(row.enabled);
                     let control = self.popup_control(
+                        kit,
                         sheet,
                         &row.id,
                         &row.label,
                         &row.items,
                         selected,
                         enabled,
-                        layout.text_width(),
+                        layout.value_column,
                         cx,
                     );
                     let note = self.note_text(state, &row.id, row.note.as_ref());
@@ -1468,20 +1631,40 @@ impl SheetPresenter {
                     } else {
                         None
                     };
-                    let mut control = div()
+                    let mut swatch = div()
                         .id(format!("sheet-swatch-{}", row.id))
                         .debug_selector(|| format!("sheet-swatch-{}", row.id))
                         .role(Role::Button)
                         .aria_label(row.label.clone())
                         .relative()
-                        .w(px((2. * layout.field) as f32))
-                        .h(px((layout.field + layout.gap / 2.) as f32))
+                        .flex()
+                        .items_center()
+                        .gap(px(tokens.space.md))
+                        .h(px(tokens.metrics.control))
+                        .px(px(tokens.space.sm))
                         .rounded(px(tokens.radius.sm))
-                        .border_1()
-                        .border_color(rgb(tokens.colors.hairline))
-                        .bg(hsla(hue / 360., saturation, lightness, alpha))
+                        .bg(rgb(tokens.colors.field))
+                        .shadow(well_edge(tokens))
+                        .when(!enabled, |d| d.opacity(0.45))
+                        .child(
+                            div()
+                                .w(px(28.))
+                                .h(px(18.))
+                                .rounded(px(tokens.radius.xs))
+                                .bg(hsla(hue / 360., saturation, lightness, alpha))
+                                .shadow(well_edge(tokens)),
+                        )
+                        .child(
+                            div()
+                                .text_role(tokens, Text::Body)
+                                .font_features(kit::tabular())
+                                .text_color(rgb(tokens.colors.secondary))
+                                .child(value.to_uppercase()),
+                        )
                         .when(enabled, |swatch| {
-                            let swatch = swatch.cursor_pointer();
+                            let swatch = swatch
+                                .cursor_pointer()
+                                .hover_style(|s| s.bg(rgb(tokens.colors.hover)));
                             let swatch = if let Some(focus) = focus {
                                 swatch.track_focus(&focus)
                             } else {
@@ -1498,8 +1681,8 @@ impl SheetPresenter {
                         .is_some_and(|(open, _)| open == &row.id)
                         && let Some((_, slot)) = &self.colour
                     {
-                        control = control.child(
-                            div().absolute().top(relative(1.)).right_0().child(
+                        swatch = swatch.child(
+                            div().absolute().top(px(tokens.metrics.control + tokens.space.xs)).left_0().child(
                                 deferred(anchored().snap_to_window().child(slot.picker.clone()))
                                     .priority(4),
                             ),
@@ -1510,7 +1693,7 @@ impl SheetPresenter {
                         self.row_frame(
                             &row.id,
                             &row.label,
-                            control.into_any_element(),
+                            swatch.into_any_element(),
                             note,
                             layout,
                         )
@@ -1519,33 +1702,44 @@ impl SheetPresenter {
                 }
                 SheetRowSpec::Choice(row) => {
                     let row_id = row.id.clone();
-                    let row_label = row.label.clone();
+                    let row_label = linux_copy(&row.label);
                     let row_selected = row.selected;
                     let row_note = row.note.clone();
                     let selected = state.toggles.get(&row_id).copied().unwrap_or(row_selected);
                     let enabled = state.enabled.get(&row_id).copied().unwrap_or(row.enabled);
-                    let (control_size, secondary, muted, accent) = {
-                        let tokens = &self.tokens;
-                        (
-                            tokens.metrics.control,
-                            tokens.colors.secondary,
-                            tokens.colors.muted,
-                            tokens.colors.accent,
-                        )
-                    };
                     let choice_id = row_id.clone();
                     let action_id = row_id.clone();
                     let style = row.style;
+                    let round = style == SheetChoiceStyle::Radio;
+                    let tokens = &self.tokens;
+                    let mark = if round {
+                        kit.check(format!("sheet-choice-mark-{row_id}"), selected, true)
+                            .into_any_element()
+                    } else {
+                        div()
+                            .size(px(16.))
+                            .rounded(px(tokens.radius.xs))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(selected, |d| {
+                                d.bg(rgb(tokens.colors.accent))
+                                    .child(checkmark_icon(12., tokens.colors.selected_text))
+                            })
+                            .when(!selected, |d| {
+                                d.bg(rgb(tokens.colors.field)).shadow(well_edge(tokens))
+                            })
+                            .into_any_element()
+                    };
                     let control = div()
                         .id(format!("sheet-choice-{row_id}"))
                         .debug_selector(|| format!("sheet-choice-{row_id}"))
                         .role(Role::CheckBox)
                         .aria_label(row_label.clone())
-                        .w(px(control_size))
-                        .h(px(control_size))
+                        .h(px(self.tokens.metrics.control))
                         .flex()
                         .items_center()
-                        .justify_center()
+                        .when(!enabled, |d| d.opacity(0.45))
                         .when(enabled, |control| {
                             control
                                 .cursor_pointer()
@@ -1570,17 +1764,7 @@ impl SheetPresenter {
                                     cx.notify();
                                 }))
                         })
-                        .child(
-                            div()
-                                .w(px((control_size * 0.58) as f32))
-                                .h(px((control_size * 0.58) as f32))
-                                .rounded_full()
-                                .border_1()
-                                .border_color(rgb(if enabled { secondary } else { muted }))
-                                .when(selected, |mark| {
-                                    mark.bg(rgb(if enabled { accent } else { muted }))
-                                }),
-                        )
+                        .child(mark)
                         .into_any_element();
                     let note = self.note_text(state, &row_id, row_note.as_ref());
                     rows.push(
@@ -1591,11 +1775,11 @@ impl SheetPresenter {
                 SheetRowSpec::Heading(row) => {
                     rows.push(
                         div()
-                            .pt(px(self.tokens.space.xs))
-                            .text_size(px(self.tokens.typography.label))
-                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .pt(px(self.tokens.space.md))
+                            .pb(px(self.tokens.space.xs))
+                            .text_role(&self.tokens, Text::Label)
                             .text_color(rgb(self.tokens.colors.secondary))
-                            .child(row.title.clone())
+                            .child(linux_copy(&row.title))
                             .into_any_element(),
                     );
                 }
@@ -1617,6 +1801,7 @@ impl Render for SheetPresenter {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // The appearance may have changed since the window opened.
         self.follow_tokens(pm_shell::scale(), cx);
+        self.motion.frame(window);
         let Some((sheet, state)) = self.active() else {
             self.fields.clear();
             self.focus_handles.clear();
@@ -1639,12 +1824,12 @@ impl Render for SheetPresenter {
         let layout = SheetLayout::resolve(&self.tokens, state.blueprint.wide);
         let tokens = self.tokens.clone();
         let tokens = &tokens;
+        let kit = Kit::new(tokens, &self.motion, Self::motion, window, cx);
         let width = layout.width as f32;
         let outer_radius = tokens.radius.xl;
-        let card_inset = tokens.space.xs;
-        let card_radius = tokens.radius.nested(outer_radius, card_inset);
+        let card_radius = tokens.radius.lg;
         let rows = self
-            .render_rows(sheet, &state, layout, window, cx)
+            .render_rows(&kit, sheet, &state, layout, window, cx)
             .into_iter()
             .enumerate()
             .map(|(index, row)| {
@@ -1652,8 +1837,9 @@ impl Render for SheetPresenter {
                     row
                 } else {
                     div()
-                        .border_t_1()
-                        .border_color(rgb(tokens.colors.separator))
+                        .flex()
+                        .flex_col()
+                        .child(kit.separator())
                         .child(row)
                         .into_any_element()
                 }
@@ -1673,11 +1859,11 @@ impl Render for SheetPresenter {
             }
             window.focus(&focus, cx);
         }
-        let footer_buttons = state
+        let footer_leading = state
             .blueprint
-            .footer
-            .iter()
-            .filter_map(|id| state.blueprint.button(id))
+            .footer_leading
+            .as_deref()
+            .and_then(|id| state.blueprint.button(id))
             .map(|button| {
                 let enabled = state
                     .enabled
@@ -1691,7 +1877,34 @@ impl Render for SheetPresenter {
                 } else {
                     None
                 };
-                self.button_element(sheet, button, enabled, focus.as_ref(), window, cx)
+                self.button_element(&kit, sheet, button, enabled, focus.as_ref(), true, cx)
+                    .into_any_element()
+            });
+        // Keep non-default buttons in authored order and guarantee the default
+        // primary button sits at the far right.
+        let mut footer_specs: Vec<_> = state
+            .blueprint
+            .footer
+            .iter()
+            .filter_map(|id| state.blueprint.button(id))
+            .collect();
+        footer_specs.sort_by_key(|b| b.default);
+        let footer_buttons = footer_specs
+            .into_iter()
+            .map(|button| {
+                let enabled = state
+                    .enabled
+                    .get(&button.id)
+                    .copied()
+                    .unwrap_or(button.enabled);
+                let focus = if enabled {
+                    let focus = self.control_focus(&button.id, cx);
+                    self.register_focus(&button.id, focus.clone());
+                    Some(focus)
+                } else {
+                    None
+                };
+                self.button_element(&kit, sheet, button, enabled, focus.as_ref(), false, cx)
                     .into_any_element()
             })
             .collect::<Vec<_>>();
@@ -1704,15 +1917,26 @@ impl Render for SheetPresenter {
         let key_actions = state.key_actions();
         let cancel_action = state.cancel_button();
         let registry = self.registry.clone();
-        let max_height = (f32::from(window.viewport_size().height) - tokens.space.xl * 4.)
-            .max(tokens.space.xl * 8.);
+        let viewport_h = f32::from(window.viewport_size().height);
+        let top_offset = if viewport_h > 0. {
+            (viewport_h * 0.12).clamp(64., 140.)
+        } else {
+            88.
+        };
+        let max_height = if viewport_h > 0. {
+            (viewport_h - top_offset - tokens.space.xxl).max(280.)
+        } else {
+            560.
+        };
         div()
             .id("linux-modal-layer")
             .size_full()
             .occlude()
-            .bg(hsla(0., 0., 0., 0.28))
+            .bg(hsla(0., 0., 0., 0.48))
             .flex()
+            .items_start()
             .justify_center()
+            .pt(px(top_offset))
             .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
             .child(
                 div()
@@ -1720,17 +1944,18 @@ impl Render for SheetPresenter {
                     .debug_selector(|| "linux-sheet".into())
                     .role(Role::Dialog)
                     .aria_label(state.blueprint.title.clone())
-                    .mt(px(tokens.space.xl * 2.))
                     .w(px(width))
+                    .max_w(relative(0.92))
                     .max_h(px(max_height))
                     .flex()
                     .flex_col()
-                    .p(px(layout.inset as f32))
-                    .rounded(px(outer_radius))
-                    .bg(rgb(tokens.colors.panel_secondary))
+                    .p(px(tokens.metrics.sheet_inset))
+                    .corner(tokens, outer_radius)
+                    .bg(rgb(tokens.colors.floating))
                     .text_color(rgb(tokens.colors.text))
-                    .text_size(px(tokens.typography.body))
-                    .shadow(pm_shell::kit::shadows(tokens, pm_design::Elevation::Menu))
+                    .text_role(tokens, Text::Body)
+                    .font_family(pm_design::TEXT_FONT)
+                    .elevated(tokens, Elevation::Sheet)
                     .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
                     .on_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
                         if event.keystroke.key == "tab" {
@@ -1757,62 +1982,68 @@ impl Render for SheetPresenter {
                     }))
                     .child(
                         div()
-                            .ml(px(layout.pad as f32))
-                            .text_size(px(tokens.typography.heading))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child(state.blueprint.title.clone()),
+                            .px(px(tokens.space.lg))
+                            .text_role(tokens, Text::Heading)
+                            .text_color(rgb(tokens.colors.text))
+                            .child(linux_copy(&state.blueprint.title)),
                     )
                     .when_some(state.blueprint.line.clone(), |sheet, line| {
                         sheet.child(
                             div()
-                                .ml(px(layout.pad as f32))
+                                .px(px(tokens.space.lg))
                                 .mt(px(tokens.space.xs))
-                                .text_size(px(tokens.typography.body))
+                                .text_role(tokens, Text::Reading)
                                 .text_color(rgb(tokens.colors.secondary))
-                                .child(line),
+                                .child(linux_copy(&line)),
                         )
                     })
                     .child(
                         div()
                             .id("linux-sheet-body")
-                            .mt(px(tokens.space.sm))
+                            .mt(px(tokens.space.lg))
                             .min_h_0()
-                            .flex_1()
+                            .flex_shrink_1()
                             .overflow_y_scroll()
                             .flex()
                             .flex_col()
-                            .rounded(px(card_radius))
-                            .bg(rgb(tokens.colors.fill))
-                            .p(px(layout.pad as f32))
+                            .corner(tokens, card_radius)
+                            .bg(ink(tokens.colors.text, tokens.translucency.hover))
+                            .px(px(tokens.space.lg))
+                            .py(px(tokens.space.xs))
                             .children(rows),
                     )
                     .when_some(state.blueprint.warning.clone(), |sheet, warning| {
                         sheet.child(
                             div()
-                                .mt(px(tokens.space.xs))
-                                .text_size(px(tokens.typography.body))
+                                .px(px(tokens.space.lg))
+                                .mt(px(tokens.space.md))
+                                .text_role(tokens, Text::Body)
                                 .text_color(rgb(tokens.colors.warning))
-                                .child(warning),
+                                .child(linux_copy(&warning)),
                         )
                     })
                     .when_some(footer_note, |sheet, (text, rgb)| {
                         sheet.child(
                             div()
-                                .mt(px(tokens.space.xs))
-                                .text_size(px(tokens.typography.body))
+                                .px(px(tokens.space.lg))
+                                .mt(px(tokens.space.md))
+                                .text_role(tokens, Text::Body)
                                 .text_color(gpui::rgb(rgb))
-                                .child(text),
+                                .child(linux_copy(&text)),
                         )
                     })
                     .child(
                         div()
-                            .mt(px(tokens.space.md))
+                            .mt(px(tokens.space.xl))
                             .flex()
-                            .justify_end()
-                            .gap(px(tokens.space.sm))
+                            .items_center()
+                            .gap(px(tokens.space.md))
+                            .children(footer_leading)
+                            .child(div().flex_1())
                             .children(footer_buttons),
                     ),
             )
+            .child(kit.settle())
             .into_any_element()
     }
 }

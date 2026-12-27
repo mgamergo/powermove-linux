@@ -227,6 +227,7 @@ impl Flow {
                 frame.eyebrow = Some("Welcome".into());
                 frame.title = "Welcome to Powermove".into();
                 frame.line = "Choose how you want to edit and work with an assistant.".into();
+                frame.preview = Some("welcome".into());
                 frame.outline = Some(Outline {
                     steps: vec![
                         "Account".into(),
@@ -246,9 +247,11 @@ impl Flow {
                 frame.default = Some("continue".into());
             }
             Step::Account if !self.cloud_available => {
+                frame.eyebrow = Some("Account".into());
                 frame.title = "Continue without an account".into();
                 frame.line =
                     "This build is offline. You can edit and export on this computer.".into();
+                frame.preview = Some("home".into());
                 frame.buttons = vec![Button::new("continue", "Continue")];
                 frame.default = Some("continue".into());
             }
@@ -256,15 +259,20 @@ impl Flow {
                 frame.eyebrow = Some("Account".into());
                 frame.title = "Use a Powermove account?".into();
                 frame.line = "You can edit without an account. To use cloud services, sign in with an email code after setup.".into();
+                frame.preview = Some("home".into());
                 frame.choices = vec![
                     WelcomeChoice {
                         id: "skip".into(),
                         label: "Continue without an account".into(),
+                        detail: Some("Edit and export locally on this computer.".into()),
+                        mark: Some("laptopcomputer".into()),
                         ..Default::default()
                     },
                     WelcomeChoice {
                         id: "sign-in".into(),
                         label: "Sign in after setup".into(),
+                        detail: Some("Connect cloud features with an email code.".into()),
+                        mark: Some("person.crop.circle.fill".into()),
                         ..Default::default()
                     },
                 ];
@@ -276,12 +284,14 @@ impl Flow {
                 frame.eyebrow = Some("Agent".into());
                 frame.title = "Choose an assistant".into();
                 frame.line = "Choose a default assistant for new chats. Connect your account later in Settings › Providers.".into();
+                frame.preview = Some("agent".into());
                 frame.cards = true;
                 frame.choices = vec![
                     WelcomeChoice {
                         id: "none".into(),
                         label: "Not now".into(),
                         detail: Some("Finish setup without an assistant.".into()),
+                        mark: Some("laptopcomputer".into()),
                         badge: Some("Recommended".into()),
                         ..Default::default()
                     },
@@ -289,12 +299,14 @@ impl Flow {
                         id: "chatgpt".into(),
                         label: "Codex".into(),
                         detail: Some("Use your ChatGPT account.".into()),
+                        mark: Some("provider.chatgpt".into()),
                         ..Default::default()
                     },
                     WelcomeChoice {
                         id: "claude".into(),
                         label: "Claude".into(),
                         detail: Some("Use your Claude account.".into()),
+                        mark: Some("provider.claude".into()),
                         ..Default::default()
                     },
                 ];
@@ -303,6 +315,7 @@ impl Flow {
                         id: "aero".into(),
                         label: "Aero".into(),
                         detail: Some("Use your Powermove plan.".into()),
+                        mark: Some("powermove".into()),
                         ..Default::default()
                     });
                 }
@@ -319,11 +332,13 @@ impl Flow {
                 frame.eyebrow = Some("Speech".into());
                 frame.title = "Set up local transcription".into();
                 frame.line = TRANSCRIPTION_SETUP.into();
+                frame.preview = Some("speech".into());
                 if crate::transcription::runtime_available() {
                     frame.line = "Choose a model to download after setup, or choose one later in Settings › Transcription.".into();
                     frame.choices.push(WelcomeChoice {
                         id: "none".into(),
                         label: "Later".into(),
+                        detail: Some("Download a speech model later in Settings.".into()),
                         ..Default::default()
                     });
                     for model in pm_transcribe::store::catalog()
@@ -338,6 +353,7 @@ impl Flow {
                             )),
                             label: model.name,
                             id: model.id,
+                            badge: model.recommended.then(|| "Recommended".into()),
                             ..Default::default()
                         });
                     }
@@ -350,12 +366,14 @@ impl Flow {
                 frame.eyebrow = Some("Workspace".into());
                 frame.title = "Start with a clean workspace".into();
                 frame.line = "Powermove's Linux workspace is ready. After Effects import is not available in this build.".into();
+                frame.preview = Some("workspace".into());
                 frame.cards = true;
                 frame.choices = vec![
                     WelcomeChoice {
                         id: "skip".into(),
                         label: "Start clean".into(),
                         detail: Some("Use Powermove's Linux workspace.".into()),
+                        mark: Some("powermove".into()),
                         badge: Some("Recommended".into()),
                         ..Default::default()
                     },
@@ -363,6 +381,7 @@ impl Flow {
                         id: "after-effects".into(),
                         label: "After Effects workspace".into(),
                         detail: Some(IMPORT_UNAVAILABLE.into()),
+                        mark: Some("folder".into()),
                         status: Some("Unavailable".into()),
                         ..Default::default()
                     },
@@ -374,6 +393,7 @@ impl Flow {
             Step::Starting => {
                 frame.title = "Finishing setup".into();
                 frame.line = "Your choices are being saved.".into();
+                frame.preview = Some("home".into());
                 frame.spinner = true;
             }
             Step::Complete => {
@@ -381,6 +401,7 @@ impl Flow {
                 frame.centred = true;
                 frame.title = "You're ready".into();
                 frame.line = "Setup is complete.".into();
+                frame.preview = Some("home".into());
             }
         }
         if let Some(notice) = self.notice {
