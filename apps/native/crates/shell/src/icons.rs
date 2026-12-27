@@ -259,6 +259,9 @@ pub fn glyph(name: &str) -> Option<Glyph> {
         // Onboarding's community links, monochrome.
         "brand.discord" => g(pierre!("BrandDiscord")),
         "brand.github" => g(pierre!("BrandGithub")),
+        #[cfg(target_os = "linux")]
+        other => return crate::icons_linux::glyph(other),
+        #[cfg(not(target_os = "linux"))]
         _ => return None,
     })
 }

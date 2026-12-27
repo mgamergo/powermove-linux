@@ -3208,8 +3208,10 @@ function InspectorSectionSlotView({
   );
 }
 
-const headingStyle = (quiet: boolean) =>
-  quiet ? { color: token("colors.secondary") } : undefined;
+const headingStyle = (quiet: boolean) => ({
+  fontSize: token("typography.title"),
+  ...(quiet ? { color: token("colors.secondary") } : {}),
+});
 /** The switch that turns one of a stack's items on and off. */
 const enabled = (rows: Row[]) =>
   rows.find((row) => row.control.kind === "toggle" && row.label === "Enabled");
@@ -3600,6 +3602,7 @@ export function InspectorPanel({
                 open={quiet || !section.collapsed}
                 inert={quiet}
                 ruled
+                alwaysShowChevron={!quiet}
                 style={
                   section.id === "vector-point"
                     ? { background: token("colors.accent_wash") }

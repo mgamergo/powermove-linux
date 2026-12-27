@@ -255,8 +255,10 @@ export function EasingPanel({ model, bindings }: EasingProps) {
         style={{
           display: "flex",
           flexDirection: "column",
+          gap: t("space.xs"),
           flexGrow: 1,
           flexBasis: t("space.hair"),
+          minWidth: 0,
         }}
       >
         <text
@@ -592,10 +594,10 @@ export function EasingPanel({ model, bindings }: EasingProps) {
                 paddingLeft: t("metrics.inset"),
                 paddingRight: t("metrics.inset"),
                 background: t(
-                  g.id === group.id ? "colors.field" : "colors.panel",
+                  g.id === group.id ? "colors.selected_fill" : "colors.panel",
                 ),
                 color: t(
-                  g.id === group.id ? "colors.accent" : "colors.secondary",
+                  g.id === group.id ? "colors.text" : "colors.secondary",
                 ),
                 borderRadius: t("metrics.control_radius"),
               }}
@@ -614,60 +616,96 @@ export function EasingPanel({ model, bindings }: EasingProps) {
           />
         </div>
         {editor === "group" && nameEditor}
-        <div
-          role="group"
-          label="Easing presets"
-          style={{ display: "grid", gridTemplateColumns: 6, gap: t("space.xs") }}
-        >
-          {group.presets.map((p) => (
-            <div
-              key={p.id}
-              id={`easing:preset:${p.id}`}
-              role="button"
-              label={p.name}
-              title={p.name}
-              aria-selected={selected?.id === p.id}
-              tabIndex={0}
-              preventDefault={{ keydown: ["Enter"] }}
-              onPointerEnter={() => preview(p)}
-              onPointerLeave={() => preview(undefined)}
-              onFocus={() => preview(p)}
-              onBlur={() => preview(undefined)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") {
+        {group.presets.length === 0 ? (
+          <text
+            style={{
+              color: t("colors.secondary"),
+              fontSize: t("typography.reading"),
+              textAlign: "center",
+              padding: t("metrics.inset"),
+            }}
+          >
+            Save a curve or import presets
+          </text>
+        ) : (
+          <div
+            role="group"
+            label="Easing presets"
+            style={{
+              display: "grid",
+              gridTemplateColumns: 3,
+              gap: t("metrics.gap"),
+            }}
+          >
+            {group.presets.map((p) => (
+              <div
+                key={p.id}
+                id={`easing:preset:${p.id}`}
+                role="button"
+                label={p.name}
+                title={p.name}
+                aria-selected={selected?.id === p.id}
+                tabIndex={0}
+                preventDefault={{ keydown: ["Enter"] }}
+                onPointerEnter={() => preview(p)}
+                onPointerLeave={() => preview(undefined)}
+                onFocus={() => preview(p)}
+                onBlur={() => preview(undefined)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    stop(e);
+                    selectPreset(p);
+                  }
+                }}
+                onClick={(e) => {
                   stop(e);
                   selectPreset(p);
-                }
-              }}
-              onClick={(e) => {
-                stop(e);
-                selectPreset(p);
-              }}
-              style={{
-                display: "flex",
-                flexDirection: "column",
-                minWidth: t("metrics.hit"),
-                minHeight: t("metrics.hit"),
-                padding: t("space.hair"),
-                borderRadius: t("metrics.control_radius"),
-                background: t(
-                  selected?.id === p.id
-                    ? "colors.selected_fill"
-                    : hover?.id === p.id
-                      ? "colors.hover"
-                      : "colors.panel",
-                ),
-              }}
-            >
-              <UI.EaseThumbnail
-                id={`easing:thumb:${p.id}`}
-                label={p.name}
-                value={p.curve}
-                style={{ height: t("metrics.control") }}
-              />
-            </div>
-          ))}
-        </div>
+                }}
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  alignItems: "center",
+                  minWidth: t("metrics.hit"),
+                  minHeight: t("metrics.hit"),
+                  padding: t("space.xs"),
+                  gap: t("space.xs"),
+                  borderRadius: t("metrics.control_radius"),
+                  background: t(
+                    selected?.id === p.id
+                      ? "colors.selected_fill"
+                      : hover?.id === p.id
+                        ? "colors.hover"
+                        : "colors.field",
+                  ),
+                }}
+              >
+                <UI.EaseThumbnail
+                  id={`easing:thumb:${p.id}`}
+                  label={p.name}
+                  value={p.curve}
+                  style={{ height: t("metrics.control"), width: "100%" }}
+                />
+                <text
+                  style={{
+                    color: t(
+                      selected?.id === p.id
+                        ? "colors.text"
+                        : "colors.secondary",
+                    ),
+                    fontSize: t("typography.minimum"),
+                    overflow: "hidden",
+                    whiteSpace: "nowrap",
+                    textOverflow: "ellipsis",
+                    textAlign: "center",
+                    width: "100%",
+                  }}
+                >
+                  {p.name}
+                </text>
+              </div>
+            ))}
+          </div>
+        )}
         <text
           id="easing:status"
           role="status"

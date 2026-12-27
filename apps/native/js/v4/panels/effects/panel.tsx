@@ -1,4 +1,4 @@
-import { useLayoutEffect, useReducer } from "preact/hooks";
+import { useLayoutEffect, useReducer, useState } from "preact/hooks";
 import {
   EmptyState,
   PopUpButton,
@@ -45,6 +45,7 @@ export function EffectsPanel({
   increaseContrast = false,
 }: EffectsPanelProps) {
   const [, redraw] = useReducer((n: number) => n + 1, 0);
+  const [clears, setClears] = useState(0);
   useLayoutEffect(() => model.subscribe(() => redraw(undefined)), [model]);
   const window = model.window();
   const scopes = model.scopes();
@@ -110,17 +111,23 @@ export function EffectsPanel({
           display: "flex",
           flexDirection: "row",
           alignItems: "center",
-          height: token("metrics.row"),
+          height: token("metrics.control"),
           paddingLeft: token("metrics.inset"),
           paddingRight: token("metrics.inset"),
+          marginBottom: token("space.md"),
           gap: token("metrics.gap"),
+          flexShrink: 0,
         }}
       >
         <TextField
           id={ids.search}
           label="Search effects"
           title="Search effects"
-          metadata={{ placeholder: "Search effects and presets", search: true }}
+          metadata={{
+            placeholder: "Search effects and presets",
+            search: true,
+            ...(clears ? { hostValue: clears } : {}),
+          }}
           attr={{ symbol: "magnifyingglass" }}
           binding={bindings.search}
           value={model.query}
@@ -129,17 +136,21 @@ export function EffectsPanel({
           style={{ flexGrow: 1 }}
           onFocus={() => model.setFocus("search")}
           onInput={(event) => {
-            if (typeof event.value === "string")
+            if (typeof event.value === "string") {
+              model.setFocus("search");
               void model.setQuery(event.value);
+            }
           }}
           preventDefault={{ keydown: ["Escape", "ArrowDown"] }}
           onKeyDown={(event) => {
+            if (event.key === "Escape" || event.key === "ArrowDown") {
+              model.setFocus("search");
+            }
             void model.key(event.key ?? "", event);
           }}
         />
         <PopUpButton
           id={ids.scope}
-          data-pm-variant="quiet"
           label={`Category, ${active.label}`}
           title="Show Category"
           binding={bindings.scope}
@@ -149,8 +160,6 @@ export function EffectsPanel({
           tabIndex={0}
           style={{
             flexShrink: 0,
-            color: token("colors.secondary"),
-            background: token("colors.panel"),
             maxWidth: token("metrics.value_column"),
           }}
           onFocus={() => model.setFocus("scope")}
@@ -214,17 +223,41 @@ export function EffectsPanel({
             action={null}
           />
         ) : window.count === 0 && !model.searching ? (
-          <text
+          <div
             style={{
-              color: token("colors.secondary"),
-              fontSize: token("typography.reading"),
-              textAlign: "center",
+              display: "flex",
+              flexDirection: "column",
+              alignItems: "center",
+              justifyContent: "center",
+              flexGrow: 1,
+              gap: token("space.md"),
+              padding: token("metrics.inset"),
             }}
           >
-            {model.query.trim()
-              ? `No effects match “${model.query}”`
-              : "Nothing here yet"}
-          </text>
+            <text
+              style={{
+                color: token("colors.secondary"),
+                fontSize: token("typography.reading"),
+                textAlign: "center",
+              }}
+            >
+              {model.query.trim()
+                ? `No effects match “${model.query}”`
+                : "Nothing here yet"}
+            </text>
+            {model.query.trim() ? (
+              <PushButton
+                id="effects:clear-search"
+                label="Clear Search"
+                onClick={() => {
+                  setClears((n) => n + 1);
+                  void model.setQuery("");
+                }}
+              >
+                Clear Search
+              </PushButton>
+            ) : null}
+          </div>
         ) : (
           <Tree
             id={ids.list}
@@ -286,6 +319,10 @@ export function EffectsPanel({
                     tabIndex={-1}
                     expanded={row.expanded}
                     onSelect={() => model.toggle(row.key)}
+                    onPointerEnter={() => model.hover(row.key)}
+                    onPointerLeave={() => {
+                      if (model.hovered === row.key) model.hover(null);
+                    }}
                     onPointerMove={() => model.hover(row.key)}
                     onFocus={() => {
                       model.focused = row.key;
@@ -356,6 +393,10 @@ export function EffectsPanel({
                   // drag; `metadata.item` names the effect). A definition that
                   // failed to load doesn't lift.
                   onDragStart={item.failed ? undefined : () => {}}
+                  onPointerEnter={() => model.hover(row.key)}
+                  onPointerLeave={() => {
+                    if (model.hovered === row.key) model.hover(null);
+                  }}
                   onPointerMove={() => model.hover(row.key)}
                   onFocus={() => {
                     model.focused = row.key;

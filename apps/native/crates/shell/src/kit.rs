@@ -800,6 +800,7 @@ impl Kit {
     pub fn check(&self, id: impl Into<SharedString>, on: bool, round: bool) -> Stateful<Div> {
         let (t, id) = (&self.t, id.into());
         let c = &t.colors;
+        #[cfg(not(target_os = "linux"))]
         let check = t.look_ink(Slot::checkbox_ink(on), Host::Kit).rgb;
         let size = 16.;
         let resolved = self
@@ -846,6 +847,9 @@ impl Kit {
                 self.symbol("checkmark", 10., Weight::Semibold, mark_color)
             })
         } else {
+            #[cfg(target_os = "linux")]
+            let off = d.bg(rgb(resolved.fill.unwrap_or(c.field)));
+            #[cfg(not(target_os = "linux"))]
             let off = d.bg(match resolved.fill {
                 Some(fill) => rgb(fill),
                 None => ink(check, t.translucency.hover),
@@ -853,7 +857,11 @@ impl Kit {
             if resolved.shadow == Some(false) {
                 off
             } else {
-                off.shadow(vec![shadow(ink(check, 0.28), 0., 0., 0.5, true)])
+                #[cfg(target_os = "linux")]
+                let edge = shadow(ink(c.text, 0.24), 0., 0., t.metrics.border, true);
+                #[cfg(not(target_os = "linux"))]
+                let edge = shadow(ink(check, 0.28), 0., 0., 0.5, true);
+                off.shadow(vec![edge])
             }
         };
         framed(d, &resolved, 1., Styled::border).when(resolved.hidden, |d| d.hidden())

@@ -968,7 +968,7 @@ function SummaryView({
             display: "flex",
             flexDirection: "row",
             alignItems: "center",
-            gap: t("metrics.gap"),
+            gap: t("space.xs"),
             flexGrow: 1,
             minWidth: 0,
           }}
@@ -987,7 +987,11 @@ function SummaryView({
               mixed={master.mixed}
               onKeyDown={stop}
               onClick={stop}
-              style={{ width: t("metrics.grade_field"), flexGrow: 0 }}
+              style={{
+                width: t("metrics.percent_field"),
+                flexGrow: 0,
+                flexShrink: 0,
+              }}
             />
           )}
           {row.group === "curve" ? (
@@ -995,6 +999,9 @@ function SummaryView({
               style={{
                 color: t("colors.secondary"),
                 fontSize: t("typography.body"),
+                whiteSpace: "nowrap",
+                overflow: "hidden",
+                textOverflow: "ellipsis",
               }}
             >
               {value}
@@ -1010,7 +1017,7 @@ function SummaryView({
                 flexDirection: "row",
                 flexWrap: "wrap",
                 alignItems: "center",
-                gap: t("metrics.gap"),
+                gap: t("space.xs"),
                 height: t("metrics.field"),
                 flexGrow: 1,
                 flexShrink: 1,
@@ -1094,6 +1101,9 @@ function ParameterView({
             fontVariantNumeric: "tabular-nums",
             flexGrow: 1,
             paddingLeft: t("metrics.gap"),
+            overflow: "hidden",
+            textOverflow: "ellipsis",
+            whiteSpace: "nowrap",
           }}
         >
           {String(p.value ?? "").toUpperCase()}
