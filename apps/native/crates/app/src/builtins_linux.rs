@@ -87,6 +87,7 @@ pub struct Host {
     /// First publications whose SurfaceView has not been laid out yet.
     pub pending: BTreeMap<String, Publication>,
     pub views: BTreeMap<String, Entity<crate::v4_view::SurfaceView>>,
+    pub headers: BTreeMap<String, Entity<crate::v4_view::HeaderView>>,
     pub natives: crate::v4_view::Natives,
     pub timeline: Option<Entity<crate::timeline_surface::TimelineSurface>>,
     pub gizmos: Option<Entity<crate::gizmo::GizmoSurface>>,
@@ -179,6 +180,7 @@ impl Default for Host {
             fact_updates: 0,
             pending: BTreeMap::new(),
             views: BTreeMap::new(),
+            headers: BTreeMap::new(),
             natives: crate::v4_view::Natives::default(),
             timeline: None,
             gizmos: None,
@@ -1564,6 +1566,59 @@ impl Controller {
         Some(view)
     }
 
+    pub fn builtin_header(
+        &mut self,
+        id: &str,
+        bounds: pm_shell::layout::Rect,
+        tabbed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let place = self.builtins.timeline_place;
+        let viewer_place = self.builtins.viewer_place;
+        let _ = self.builtin_panel(id, bounds, window, cx);
+        self.builtins.timeline_place = place;
+        self.builtins.viewer_place = viewer_place;
+        let view = self.builtins.views.get(id)?.clone();
+        if !view.read(cx).has_header() {
+            return None;
+        }
+        let header = self
+            .builtins
+            .headers
+            .entry(id.into())
+            .or_insert_with(|| cx.new(|cx| crate::v4_view::HeaderView::new(view.clone(), cx)))
+            .clone();
+        header.update(cx, |h, cx| h.set_tabbed(tabbed, cx));
+        let viewer_time = (id == "viewer").then(|| crate::viewer2::live_timecode_overlay(self, view, cx));
+        if tabbed {
+            return Some(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_none()
+                    .h_full()
+                    .child(header)
+                    .children(viewer_time)
+                    .into_any_element(),
+            );
+        }
+        let agent_pad = (id == "agent").then(|| {
+            let m = self.host.borrow().tokens.metrics;
+            ((m.agent_gap - m.pill_inset).max(0.), m.gap)
+        });
+        Some(
+            div()
+                .relative()
+                .w_full()
+                .h_full()
+                .when_some(agent_pad, |d, (left, right)| d.pl(px(left)).pr(px(right)))
+                .child(header.cached(StyleRefinement::default().w_full().h_full()))
+                .children(viewer_time)
+                .into_any_element(),
+        )
+    }
+
     /// Shows the Export sheet inside the compile shell's embedded modal slot.
     /// The panel realm, model, surface view, platform requests and publication
     /// drain are the shared v4 implementation; only the sheet presenter is the
@@ -1716,6 +1771,7 @@ impl Controller {
         }
         self.builtins.pending.clear();
         self.builtins.views.clear();
+        self.builtins.headers.clear();
         self.builtins.natives.views.borrow_mut().clear();
         self.builtins.natives.published.replace(None);
         self.builtins.timeline = None;

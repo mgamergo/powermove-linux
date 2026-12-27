@@ -10210,7 +10210,49 @@ impl TimelineSurface {
     fn paint_linux_transport(&self, origin: Point<Pixels>, window: &mut Window, cx: &mut App) {
         let Some(frame) = &self.frame else { return };
         let time = self.delegate.time(cx);
-        let marks = frame.playhead(time, &self.tokens).unwrap_or_default();
+        let fps = self.model.index.fps.max(1.);
+        let tc = crate::timecode::timecode(time, fps);
+        let tc_size = px(self.tokens.typography.timecode);
+        let tc_run = TextRun {
+            len: tc.len(),
+            font: Font {
+                family: pm_design::TEXT_FONT.into(),
+                weight: FontWeight(self.tokens.typography.medium_weight),
+                features: FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)])),
+                ..window.text_style().font()
+            },
+            color: rgb_to_hsla(rgb(self.tokens.colors.text)),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+            letter_spacing: None,
+        };
+        let tc_line = window
+            .text_system()
+            .shape_line(tc.into(), tc_size, &[tc_run]);
+        let right = origin.x + px(self.view.layer_column as f32);
+        if let Some(slot) = self.outline.timecode_bounds(right, tc_line.width, cx) {
+            let line_h = tc_size * self.tokens.typography.dense_leading;
+            let y = slot.origin.y + (slot.size.height - line_h) * 0.5;
+            let _ = tc_line.paint(
+                point(slot.origin.x, y.max(slot.origin.y)),
+                line_h,
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
+        }
+        let mut marks = frame.playhead(time, &self.tokens).unwrap_or_default();
+        for mark in &mut marks {
+            if mark.shape == "ph-head" {
+                // Keep the playhead pin strictly below the ruler label baseline
+                // so it never overlaps 0:00 or other ruler labels.
+                let delta = 2.0_f64.min((mark.bounds.height - 8.0).max(0.0));
+                mark.bounds.y += delta;
+                mark.bounds.height -= delta;
+            }
+        }
         let skimmer = self.skimmer_at();
         window.paint_layer(self.bounds, |window| {
             if let Some((x, code)) = skimmer {
@@ -10763,6 +10805,28 @@ fn paint_with_controls(
     cx: &mut App,
 ) {
     let at = |x: f64, y: f64| origin + point(px(x as f32), px(y as f32));
+    #[cfg(target_os = "linux")]
+    let b = if op.id.starts_with("work-bar:") {
+        // Keep work-area brackets strictly below the ruler label baseline (e.g. 0:20).
+        let top = (t.metrics.ruler as f64 - 8.).max(op.bounds.y);
+        let mut r = op.bounds;
+        if op.id.ends_with(":wing") {
+            r.y = top;
+            r.height = r.height.min(2.);
+        } else {
+            let bottom = r.y + r.height;
+            r.y = top;
+            r.height = (bottom - top).max(2.);
+        }
+        r
+    } else if op.id.starts_with("time:") {
+        let mut r = op.bounds;
+        r.y = (r.y - 1.).max(0.5);
+        r
+    } else {
+        op.bounds
+    };
+    #[cfg(not(target_os = "linux"))]
     let b = op.bounds;
     let area = Bounds::new(at(b.x, b.y), size(px(b.width as f32), px(b.height as f32)));
     let alpha = (op.opacity.clamp(0., 1.) * 255.).round() as u32;
@@ -11794,7 +11858,14 @@ fn paint_with_controls(
             // Centred labels (the ruler's) keep clear of `minX`.
             let x = if op.detail["align"] == "center" {
                 let x = b.x + (b.width - f32::from(line.width) as f64) / 2.;
-                x.max(op.detail["minX"].as_f64().unwrap_or(f64::MIN))
+                let min_x = op.detail["minX"].as_f64().unwrap_or(f64::MIN);
+                #[cfg(target_os = "linux")]
+                let min_x = if op.id.starts_with("time:") && min_x.is_finite() {
+                    min_x + 2.
+                } else {
+                    min_x
+                };
+                x.max(min_x)
             } else if op.detail["align"] == "right" {
                 b.x + b.width - f32::from(line.width) as f64
             } else {

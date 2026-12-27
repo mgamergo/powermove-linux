@@ -966,17 +966,36 @@ impl pm_shell::integration::Integration for Bridge {
     }
     #[cfg(target_os = "linux")]
     fn shown_panels(&self, shown: &[&str], cx: &mut App) {
-        self.0.update(cx, |v, _| {
+        self.0.update(cx, |v, cx| {
             v.builtins.agent_shown = shown.contains(&"agent");
             if !shown.contains(&"scopes") {
                 crate::scopes_panel::hide_scopes(v);
+            }
+            let timeline = shown.contains(&"timeline");
+            if v.timeline_shown.replace(timeline) != Some(timeline) {
+                cx.spawn(async move |this, cx| {
+                    let _ = this.update(cx, |v, cx| v.update_builtins(cx));
+                })
+                .detach();
             }
         });
     }
 
     #[cfg(target_os = "linux")]
-    fn header(&self, id: &str, _: pm_shell::layout::Rect, _: bool, _: &mut Window, cx: &mut App) -> Option<AnyElement> {
-        (id == "scopes").then(|| self.0.update(cx, crate::scopes_panel::header))
+    fn header(
+        &self,
+        id: &str,
+        bounds: pm_shell::layout::Rect,
+        tabbed: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<AnyElement> {
+        self.0.update(cx, |v, cx| {
+            if id == "scopes" {
+                return Some(crate::scopes_panel::header(v, cx));
+            }
+            v.builtin_header(id, bounds, tabbed, window, cx)
+        })
     }
 
     #[cfg(target_os = "linux")]
