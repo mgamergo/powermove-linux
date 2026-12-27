@@ -2245,6 +2245,18 @@ impl SurfaceView {
             &tokens,
         );
         let disabled = view.disabled;
+        let destructive = button_role == Some("destructive") || {
+            #[cfg(target_os = "linux")]
+            {
+                self.publication.panel == "settings"
+                    && matches!(kind, crate::v4_control::Kind::Push)
+                    && crate::settings_form::is_destructive_button(label)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                false
+            }
+        };
         let control = cx.new(|cx| {
             let mut control = crate::v4_control::NativeControl::new(
                 crate::v4_control::ControlSpec {
@@ -2255,7 +2267,7 @@ impl SurfaceView {
                     options,
                     disabled,
                     default: primary,
-                    destructive: button_role == Some("destructive"),
+                    destructive,
                     // Bar pop-ups are borderless titles; the rest keep the
                     // bezel. `quiet` is the borderless title in the
                     // secondary ink, for an option bar under a composer.
@@ -5136,6 +5148,44 @@ impl SurfaceView {
             cx,
         );
     }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn settings_tokens(&self) -> &pm_design::Tokens {
+        &self.table.tokens
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn settings_scroll(&self, id: Id) -> Option<&ScrollHandle> {
+        self.scrolls.get(&id)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn settings_reset_scroll(&mut self) {
+        for handle in self.scrolls.values() {
+            handle.set_offset(point(px(0.), px(0.)));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn settings_field_entity(&self, id: Id) -> Option<&Entity<TextField>> {
+        self.fields.get(&id)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn settings_click(&mut self, id: Id, cx: &mut Context<Self>) {
+        self.send(id, "click", EventDetail::default(), cx);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn settings_child(
+        &self,
+        id: Id,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        skip: Option<Id>,
+    ) -> AnyElement {
+        self.element(id, window, cx, skip)
+    }
+
     fn element(
         &self,
         id: Id,
@@ -5143,6 +5193,12 @@ impl SurfaceView {
         cx: &mut Context<Self>,
         skip: Option<Id>,
     ) -> AnyElement {
+        #[cfg(target_os = "linux")]
+        if self.publication.panel == "settings"
+            && let Some(rendered) = crate::settings_form::render_node(self, id, window, cx, skip)
+        {
+            return rendered;
+        }
         // The render recurses here once per level of the tree: this frame
         // holds only the children loop. What a node is before and after its
         // children is built in frames of their own (`element_open`,

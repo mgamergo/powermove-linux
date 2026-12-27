@@ -129,7 +129,7 @@ pub struct Host {
     pub viewer_place: Option<pm_shell::layout::Rect>,
     pub(crate) project_preview: Option<crate::linux::project_preview::ProjectPreview>,
     pub export_modal: Option<ModalId>,
-    pub(crate) settings_chrome: Option<()>,
+    pub(crate) settings_chrome: Option<Entity<crate::settings_form::SettingsSheet>>,
 }
 
 impl Default for Host {
@@ -1374,7 +1374,11 @@ impl Controller {
         self.builtins.open = open.iter().map(|id| (*id).to_owned()).collect();
         for panel in pm_builtins::BUILTIN_PANELS.iter() {
             let id = panel.id.as_str();
-            let shown = open.contains(&id);
+            let shown = match id {
+                "settings" => self.builtins.settings_modal.is_some(),
+                "export" => self.builtins.export_modal.is_some(),
+                _ => open.contains(&id),
+            };
             if shown && (runtime.is_parked(id) || !self.builtins.mounts.contains(id)) {
                 self.start_builtin(id, false, cx);
             } else if !shown
@@ -1394,7 +1398,12 @@ impl Controller {
                     };
                     let _ = this.update(cx, |v, cx| {
                         v.builtins.parking.remove(&panel);
-                        if parked && v.builtins.open.contains(&panel) {
+                        let still_shown = match panel.as_str() {
+                            "settings" => v.builtins.settings_modal.is_some(),
+                            "export" => v.builtins.export_modal.is_some(),
+                            _ => v.builtins.open.contains(&panel),
+                        };
+                        if parked && still_shown {
                             v.start_builtin(&panel, false, cx);
                         }
                     });
