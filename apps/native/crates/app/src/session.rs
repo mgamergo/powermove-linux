@@ -1609,16 +1609,18 @@ impl pm_shell::integration::Integration for Bridge {
     #[cfg(target_os = "linux")]
     fn status_trailing(&self, cx: &App) -> String {
         let c = self.0.read(cx);
-        if c.published.is_none() {
+        let Some(p) = c.published.as_ref() else {
             return String::new();
-        }
+        };
         let presented = c.viewer.as_ref().map_or(0, |v| v.status().presented);
         let playback =
             c.frame_facts
                 .playback_state(c.playing(), presented, std::time::Instant::now());
+        let dimensions = published_frame(p).map_or(c.dimensions, |(dimensions, _)| dimensions);
+        let rate = published_rate(p);
         format!(
             "{playback} · {}",
-            panels::format_facts(c.dimensions, c.rate.to_f64())
+            panels::format_facts(dimensions, rate.to_f64())
         )
     }
     fn status_alert(&self, cx: &App) -> String {
@@ -8020,18 +8022,10 @@ impl Controller {
             if let Some(p) = &self.published {
                 self.path = p.path.clone();
                 self.rate = published_rate(p);
-                self.dimensions = composition_size(
-                    p.snapshot
-                        .root()
-                        .and_then(|r| r.get("w"))
-                        .and_then(pm_model::Node::as_f64)
-                        .unwrap_or(1920.),
-                    p.snapshot
-                        .root()
-                        .and_then(|r| r.get("h"))
-                        .and_then(pm_model::Node::as_f64)
-                        .unwrap_or(1080.),
-                );
+                if let Some((dimensions, background)) = published_frame(p) {
+                    self.dimensions = dimensions;
+                    self.background = background;
+                }
                 self.message = if p.dirty {
                     "Edited".into()
                 } else {
