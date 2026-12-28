@@ -97,6 +97,7 @@ pub(crate) fn fit_title(title: &str, titles: &[String], fits: usize) -> String {
 }
 
 /// A moment as the host writes a short day and time.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 pub(crate) fn exact_time(at_ms: i64) -> String {
     crate::seams::datetime::exact_time(at_ms)
 }

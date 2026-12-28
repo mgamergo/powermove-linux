@@ -908,21 +908,13 @@ impl LinuxHome {
             .filter(|other| other.title() == row.title())
             .count()
             > 1;
-        if !repeated {
-            return facts;
-        }
         let (verb, at) = if row.trashed {
             ("Deleted", row.deleted_ms.or(row.modified_ms))
         } else {
             ("Edited", row.modified_ms)
         };
-        at.map_or(facts.clone(), |at| {
-            facts.replacen(
-                &format!("{verb} {}", ago(Some(at), now)),
-                &format!("{verb} {}", crate::project_library_shared::exact_time(at)),
-                1,
-            )
-        })
+        let replacement = format!("{verb} {}", format_local_time(at, now, repeated));
+        facts.replacen(&format!("{verb} {}", ago(at, now)), &replacement, 1)
     }
 
     fn card_menu_popup(
@@ -1352,9 +1344,9 @@ impl LinuxHome {
         let over = kit.hovered(hover_key);
         let title = row.title();
         let modified = if row.trashed {
-            ago(row.deleted_ms.or(row.modified_ms), now)
+            format_local_time(row.deleted_ms.or(row.modified_ms), now, false)
         } else {
-            ago(row.modified_ms, now)
+            format_local_time(row.modified_ms, now, false)
         };
         let duration = row.length().unwrap_or_else(|| "—".into());
         let dims = row
@@ -2295,6 +2287,70 @@ impl Render for LinuxHome {
             .child(sidebar)
             .child(content)
             .child(kit.settle())
+    }
+}
+
+struct LocalDateTime {
+    year: i32,
+    month: usize,
+    day: i32,
+    hour: i32,
+    minute: i32,
+}
+
+fn local_parts(ms: i64) -> Option<LocalDateTime> {
+    let secs = ms.div_euclid(1000) as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let ptr = unsafe { libc::localtime_r(&secs, &mut tm) };
+    if ptr.is_null() {
+        return None;
+    }
+    Some(LocalDateTime {
+        year: tm.tm_year + 1900,
+        month: tm.tm_mon.clamp(0, 11) as usize,
+        day: tm.tm_mday,
+        hour: tm.tm_hour,
+        minute: tm.tm_min,
+    })
+}
+
+fn format_local_time(at_ms: Option<i64>, now_ms: i64, exact_for_repeated: bool) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let Some(at) = at_ms else {
+        return ago(at_ms, now_ms);
+    };
+    let (Some(at_p), Some(now_p)) = (local_parts(at), local_parts(now_ms)) else {
+        return ago(at_ms, now_ms);
+    };
+    let diff_secs = (now_ms - at) / 1000;
+    if (0..3600).contains(&diff_secs) {
+        if diff_secs < 90 {
+            if exact_for_repeated {
+                return format!("today, {:02}:{:02}", at_p.hour, at_p.minute);
+            }
+            return "just now".into();
+        }
+        return format!("{} min ago", (diff_secs as f64 / 60.).round() as i64);
+    }
+    if (at_p.year, at_p.month, at_p.day) == (now_p.year, now_p.month, now_p.day) {
+        return format!("today, {:02}:{:02}", at_p.hour, at_p.minute);
+    }
+    let mon = MONTHS[at_p.month];
+    if at_p.year == now_p.year {
+        if exact_for_repeated {
+            format!("{} {mon}, {:02}:{:02}", at_p.day, at_p.hour, at_p.minute)
+        } else {
+            format!("{} {mon}", at_p.day)
+        }
+    } else if exact_for_repeated {
+        format!(
+            "{} {mon} {}, {:02}:{:02}",
+            at_p.day, at_p.year, at_p.hour, at_p.minute
+        )
+    } else {
+        format!("{} {mon} {}", at_p.day, at_p.year)
     }
 }
 
