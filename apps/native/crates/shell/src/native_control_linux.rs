@@ -239,9 +239,17 @@ impl NativeControl {
             }
             Some(v)
         } else if matches!(self.kind, Kind::Search | Kind::Text) {
-            let unchanged = self.search_value.replace(value.clone()).as_ref() == Some(value);
             let editing = self.inner.read(cx).is_editing_text(cx);
-            (!unchanged && !editing).then(|| value.clone())
+            let host_clear = self.kind == Kind::Search
+                && value.as_str() == Some("")
+                && self.inner.read(cx).spec().value.as_str() != Some("");
+            let unchanged = self.search_value.as_ref() == Some(value);
+            if (!unchanged && !editing) || host_clear {
+                self.search_value = Some(value.clone());
+                Some(value.clone())
+            } else {
+                None
+            }
         } else {
             Some(value.clone())
         };

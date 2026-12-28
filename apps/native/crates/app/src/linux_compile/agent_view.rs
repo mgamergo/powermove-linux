@@ -369,6 +369,20 @@ impl AgentMenuView {
                 self.step(1, cx);
                 true
             }
+            "left" | "right" if self.query.is_empty() => {
+                let harnesses = self.harnesses();
+                if harnesses.len() >= 2 {
+                    let active = harnesses.iter().position(|h| h.checked).unwrap_or(0);
+                    let delta: isize = if event.keystroke.key == "left" { -1 } else { 1 };
+                    let next =
+                        ((active as isize + delta).rem_euclid(harnesses.len() as isize)) as usize;
+                    let idx = harnesses[next].index;
+                    self.choose_index(idx, cx);
+                    true
+                } else {
+                    false
+                }
+            }
             "enter" => {
                 if let Some(index) = self.highlighted {
                     self.choose_index(index, cx);

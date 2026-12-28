@@ -525,6 +525,7 @@ impl Render for ErrorLogWindow {
                         div()
                             .flex()
                             .flex_col()
+                            .flex_none()
                             .rounded(px(t.radius.lg))
                             .bg(rgb(t.colors.fill))
                             .border_1()

@@ -3641,9 +3641,11 @@ function Question({
   const typed = !quick || questions[0]!.allowOther !== false;
   const [sent, setSent] = useState(false);
   const typedKey = (q: string) => `${r.id}:${q}`;
+  const hasTyped = questions.some(
+    (q) => (local.typed[typedKey(str(q.id))] ?? "").trim().length > 0,
+  );
   const answered =
-    Object.values(r.chosen).some((a) => a.length > 0) ||
-    questions.some((q) => (local.typed[typedKey(str(q.id))] ?? "").trim());
+    Object.values(r.chosen).some((a) => a.length > 0) || hasTyped;
   const approval =
     open &&
     questions.length === 1 &&
@@ -3815,16 +3817,18 @@ function Question({
                 {multiple && options.length > 0 && (
                   <text style={faint}>Choose any that apply</text>
                 )}
-                {!approval && q.allowOther !== false && (
+                {q.allowOther !== false && (
                   <Field
                     id={`${r.id}-${id}-other`}
                     style={cardControl}
                     label={`Answer: ${plain(str(q.question))}`}
                     value={local.typed[typedKey(id)] ?? ""}
                     metadata={{
-                      placeholder: options.length
-                        ? "Or type an answer"
-                        : "Type an answer",
+                      placeholder: approval
+                        ? "Or tell the agent what to do instead"
+                        : options.length
+                          ? "Or type an answer"
+                          : "Type an answer",
                       secret: q.secret === true,
                     }}
                     onInput={(e) => {
@@ -3894,7 +3898,8 @@ function Question({
           </div>
         );
       })}
-      {!approval && open && (typed || v.transport === "reply") && (
+      {open &&
+        (approval ? typed && hasTyped : typed || v.transport === "reply") && (
         <div
           style={{
             ...row,
@@ -3902,7 +3907,7 @@ function Question({
             gap: t("metrics.text_padding"),
           }}
         >
-          {v.transport === "reply" && (
+          {!approval && v.transport === "reply" && (
             <UI.PushButton
               id={`${r.id}-skip`}
               style={cardControl}
@@ -3917,7 +3922,7 @@ function Question({
               id={`${r.id}-answer`}
               style={cardControl}
               role="default"
-              label="Answer"
+              label={approval ? "Send" : "Answer"}
               disabled={!answered}
               onClick={
                 answered

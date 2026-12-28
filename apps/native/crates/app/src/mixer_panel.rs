@@ -170,7 +170,7 @@ impl Layout {
         // The row's inset above and below, the readout, the scale's end
         // labels standing half out of the rail at either end, Mute and Solo,
         // the name, and the gaps between those four rows.
-        let kept = m.gap * 2. + line(t, ty.body) + small + m.hit + small + m.gap * 3.;
+        let kept = m.inset * 2. + line(t, ty.body) + small + m.hit + small + m.gap * 3.;
         let mut travel = height - kept;
         let pan = travel - (small + m.gap) >= LEAST_TRAVEL;
         let mut slots = 0;
@@ -963,7 +963,7 @@ fn render(
                         .text_color(rgb(t.colors.text))
                         .child("Import Media…")
                         .on_click(cx.listener(|v, _, _, _| {
-                            v.host.borrow().send_command("importMedia", vec![]);
+                            v.host.borrow().send_command("import", vec![]);
                         })),
                 ),
             )
@@ -1812,7 +1812,7 @@ mod tests {
         if layout.slots > 0 {
             rows.push(small * layout.slots as f32 + 2. * (layout.slots - 1) as f32);
         }
-        m.gap * 2. + rows.iter().sum::<f32>() + m.gap * (rows.len() - 1) as f32
+        m.inset * 2. + rows.iter().sum::<f32>() + m.gap * (rows.len() - 1) as f32
     }
 
     #[test]

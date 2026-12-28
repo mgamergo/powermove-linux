@@ -118,6 +118,7 @@ pub(crate) type PasteHandler = Rc<dyn Fn(&ClipboardItem) -> bool>;
 pub struct TextInputView {
     pub(crate) paste_handler: Option<PasteHandler>,
     pub focus: FocusHandle,
+    tab_index: isize,
     pub text: Zeroizing<String>,
     pub placeholder: String,
     label: String,
@@ -183,6 +184,7 @@ impl TextInputView {
         Self {
             paste_handler: None,
             focus: cx.focus_handle().tab_stop(true),
+            tab_index: 0,
             saved: Zeroizing::new(text.clone()),
             text: Zeroizing::new(text),
             placeholder: String::new(),
@@ -275,12 +277,15 @@ impl TextInputView {
 
     pub fn set_disabled(&mut self, disabled: bool) {
         self.disabled = disabled;
-        if disabled {
-            self.focus = self.focus.clone().tab_stop(false);
-        }
+        self.focus = self
+            .focus
+            .clone()
+            .tab_stop(!self.disabled && self.tab_index >= 0)
+            .tab_index(self.tab_index.max(0));
     }
 
     pub fn set_tab_index(&mut self, index: isize) {
+        self.tab_index = index;
         self.focus = self
             .focus
             .clone()
@@ -1206,6 +1211,10 @@ impl Render for TextInputView {
         if self.editing && !focused {
             self.commit(cx);
             self.emit_portable(TextEvent::Blurred, cx);
+        }
+        #[cfg(target_os = "linux")]
+        if !self.editing && focused {
+            self.follow_caret.set(true);
         }
         self.editing = focused;
         let tokens = &self.tokens;

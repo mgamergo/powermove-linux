@@ -1261,7 +1261,15 @@ impl GpuiControl {
         let title = self.popup_display_title();
         let d = self
             .popup_bezel(kit, title, id)
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    if this.core.enabled {
+                        window.focus(&this.focus, cx);
+                    }
+                    cx.stop_propagation();
+                }),
+            );
         if self.core.enabled {
             d.on_click(cx.listener(|this, _, _, cx| this.press(cx)))
         } else {
@@ -1277,7 +1285,15 @@ impl GpuiControl {
         let bezel = self
             .popup_bezel(kit, title, id)
             .on_prepaint(move |prepaint, _, _| bezel_bounds.set(Some(prepaint.bounds)))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    if this.core.enabled {
+                        window.focus(&this.focus, cx);
+                    }
+                    cx.stop_propagation();
+                }),
+            )
             .when(self.core.enabled, |d| {
                 d.on_click(cx.listener(|this, _, _, cx| this.press(cx)))
             });
@@ -1435,7 +1451,15 @@ impl GpuiControl {
                     .when(!on && !seg_disabled, |d| {
                         d.hover_style(move |s| s.bg(rgb(hover_bg)))
                     })
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            if this.core.enabled && !seg_disabled {
+                                window.focus(&this.focus, cx);
+                            }
+                            cx.stop_propagation();
+                        }),
+                    );
                 if let Some(sym) = symbol {
                     item = item.child(kit.symbol(
                         sym,
@@ -1493,7 +1517,10 @@ impl GpuiControl {
         .child(frame)
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(|this, event: &MouseDownEvent, _, cx| {
+            cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                if this.core.enabled {
+                    window.focus(&this.focus, cx);
+                }
                 cx.stop_propagation();
                 let position = this
                     .core
@@ -1727,7 +1754,15 @@ impl GpuiControl {
                 inset: true,
             }])
             .cursor_pointer()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    if this.core.enabled {
+                        window.focus(&this.focus, cx);
+                    }
+                    cx.stop_propagation();
+                }),
+            )
             .on_click(cx.listener(|this, _, _, cx| this.press(cx)))
     }
 }

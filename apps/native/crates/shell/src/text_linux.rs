@@ -273,7 +273,7 @@ impl TextField {
             self.focused = false;
         }
         self.inner.update(cx, |input, cx| {
-            input.disabled = disabled;
+            input.set_disabled(disabled);
             cx.notify();
         });
         cx.notify();

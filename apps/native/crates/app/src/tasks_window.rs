@@ -632,7 +632,7 @@ impl Render for LinuxTasksWindow {
                         view.cancel(id, source, queue_row, cx);
                     })),
                 );
-            } else if queue_row && (failed || interrupted) {
+            } else if queue_row && interrupted {
                 trailing = trailing.child(
                     kit.icon_button(
                         format!("retry-task-{id}"),
@@ -764,6 +764,7 @@ impl Render for LinuxTasksWindow {
                     div()
                         .flex()
                         .flex_col()
+                        .flex_none()
                         .rounded(px(t.radius.lg))
                         .bg(rgb(c.fill))
                         .border_1()

@@ -769,7 +769,7 @@ fn render(
                             button("transcript-import", "Import Media…", true)
                                 .mt(px(t.space.sm))
                                 .on_click(cx.listener(|v, _, _, _| {
-                                    v.host.borrow().send_command("importMedia", vec![]);
+                                    v.host.borrow().send_command("import", vec![]);
                                 })),
                         )
                     })

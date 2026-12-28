@@ -471,7 +471,10 @@ impl MenuBar {
                         ))
                         .when(has_children, |row| {
                             row.cursor_pointer()
+                                .focusable()
+                                .tab_stop(true)
                                 .hover_style(|s| s.bg(rgb(t.colors.selected_fill)))
+                                .focus_visible_style(|s| s.bg(rgb(t.colors.selected_fill)))
                                 .on_hover(cx.listener(move |bar, hovered: &bool, _, cx| {
                                     if *hovered {
                                         match &mut bar.open {
@@ -722,9 +725,12 @@ impl MenuBar {
                     .justify_between()
                     .gap(px(t.space.lg))
                     .cursor_pointer()
+                    .focusable()
+                    .tab_stop(true)
                     .text_color(rgb(t.colors.text))
                     .when(active, |r| r.bg(rgb(t.colors.selected_fill)))
                     .hover_style(|s| s.bg(rgb(t.colors.selected_fill)))
+                    .focus_visible_style(|s| s.bg(rgb(t.colors.selected_fill)))
                     .on_hover(cx.listener(move |bar, hovered: &bool, _, cx| {
                         if *hovered && open_menu != Some(index) {
                             bar.open_collapsed(Some(index), cx);
