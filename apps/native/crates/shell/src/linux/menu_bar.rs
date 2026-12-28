@@ -165,6 +165,31 @@ fn flat_rows(
     rows
 }
 
+fn linux_menus() -> Vec<(&'static str, Vec<menu::Item>)> {
+    menu::menus()
+        .into_iter()
+        .map(|(title, items)| {
+            let mut filtered: Vec<menu::Item> = Vec::with_capacity(items.len());
+            for item in items {
+                if item.label.is_empty() {
+                    if filtered.last().is_some_and(|prev| !prev.label.is_empty()) {
+                        filtered.push(item);
+                    }
+                    continue;
+                }
+                if menu::linux_supported(&item.command) {
+                    filtered.push(item);
+                }
+            }
+            while filtered.last().is_some_and(|item| item.label.is_empty()) {
+                filtered.pop();
+            }
+            (title, filtered)
+        })
+        .filter(|(_, items)| !items.is_empty())
+        .collect()
+}
+
 impl MenuBar {
     pub fn new(
         available: impl Fn(&menu::Item, &App) -> bool + 'static,
@@ -179,7 +204,7 @@ impl MenuBar {
         recent: impl Fn(&App) -> Vec<(String, String)> + 'static,
     ) -> Self {
         Self {
-            menus: menu::menus(),
+            menus: linux_menus(),
             keymap_revision: keymap::revision(),
             open: MenuOpen::None,
             collapsed: Rc::new(Cell::new(false)),
@@ -222,7 +247,7 @@ impl MenuBar {
         let revision = keymap::revision();
         if revision != self.keymap_revision {
             self.keymap_revision = revision;
-            self.menus = menu::menus();
+            self.menus = linux_menus();
         }
     }
 

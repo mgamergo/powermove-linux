@@ -1238,6 +1238,49 @@ pub fn linux_shortcut(chord: &str) -> String {
     s
 }
 
+/// Commands present in the shared menu/palette model that have no Linux handler.
+/// Linux menu bars, project menus, and the command palette omit these rows.
+pub const LINUX_UNHANDLED: &[&str] = &[
+    "orderFrontStandardAboutPanel:",
+    "checkForUpdates",
+    "whatsNew",
+    "services",
+    "hide:",
+    "hideOtherApplications:",
+    "unhideAllApplications:",
+    "newWindow",
+    "newFile",
+    "newExtension",
+    "native.saveTake",
+    "showGuessPanel:",
+    "toggleContinuousSpellChecking:",
+    "showWritingTools:",
+    "orderFrontCharacterPalette:",
+    "fitView",
+    "look.reset",
+    "fieldMenu",
+    "newTab",
+    "nextTab",
+    "previousTab",
+    "moveTabToNewWindow",
+    "mergeAllWindows",
+    "toggleTabOverview:",
+    "migrationReport",
+    "arrangeInFront:",
+    "help",
+    "welcomeIntro",
+    "native.addCompositionToTimeline",
+    "native.addLayerFromAsset",
+    "viewer.comments",
+    "renameProject",
+];
+
+/// Whether `command` is handled on Linux and should be offered in Linux menus
+/// and the command palette.
+pub fn linux_supported(command: &str) -> bool {
+    !LINUX_UNHANDLED.contains(&command)
+}
+
 /// Converts a raw chord or a macOS glyph string into Linux shortcut text.
 pub fn linux_display_shortcut(raw: &str) -> String {
     if raw.is_empty() {

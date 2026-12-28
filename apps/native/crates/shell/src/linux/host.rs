@@ -713,23 +713,33 @@ impl Host {
 
     fn project_menu(&self, x: f32) {
         let state = self.menu_state.borrow();
-        let mut entries = crate::menu::project_menu_entries_with(
+        let raw = crate::menu::project_menu_entries_with(
             self.title.borrow().as_deref().unwrap_or_default(),
             &state.recent,
             self.toolbar.project_menu.as_deref(),
         );
-        for entry in &mut entries {
-            entry.enabled &= !state.disabled.contains(&entry.command);
-            match entry.command.as_str() {
-                "renameProject" => entry.enabled = false, // Renaming is managed in Home.
-                "revealProject" => {
-                    entry.enabled &= self.document_path.borrow().is_some();
-                    if entry.label == "Show in Finder" {
-                        entry.label = "Reveal in File Manager".into();
-                    }
+        let mut entries: Vec<crate::menu::MenuEntry> = Vec::with_capacity(raw.len());
+        for mut entry in raw {
+            if entry.label.is_empty() {
+                if entries.last().is_some_and(|prev| !prev.label.is_empty()) {
+                    entries.push(entry);
                 }
-                _ => {}
+                continue;
             }
+            if !entry.command.is_empty() && !crate::menu::linux_supported(&entry.command) {
+                continue;
+            }
+            entry.enabled &= !state.disabled.contains(&entry.command);
+            if entry.command == "revealProject" {
+                entry.enabled &= self.document_path.borrow().is_some();
+                if entry.label == "Show in Finder" {
+                    entry.label = "Show in Files".into();
+                }
+            }
+            entries.push(entry);
+        }
+        while entries.last().is_some_and(|e| e.label.is_empty()) {
+            entries.pop();
         }
         drop(state);
         self.context_menu(&entries, x, self.toolbar_inset());

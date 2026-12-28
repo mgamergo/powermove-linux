@@ -67,7 +67,8 @@ pub(crate) fn rows(state: &MenuState) -> Vec<Row> {
             titled("Open Recent", name, format!("openRecentProject:{id}"))
         }))
         .filter(|(_, name, args, _)| {
-            !matches!(name.as_str(), "palette" | "checkForUpdates" | "newExtension")
+            name != "palette"
+                && menu::linux_supported(name)
                 && !(menu::SUBMENUS.contains(&name.as_str()) && args.is_empty())
                 && !state.disabled.contains(name)
                 && seen.insert(menu::palette_command(name, args))
