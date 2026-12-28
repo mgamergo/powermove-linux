@@ -3294,7 +3294,12 @@ impl Controller {
         if render_changed {
             crate::raster_overrides::published(&self.engine, &p);
         }
-        if render_changed
+        let viewer_behind = self.viewer.as_ref().is_some_and(|viewer| {
+            viewer
+                .published_revision()
+                .is_none_or(|(doc, revision)| doc != p.snapshot.doc_id || revision < p.snapshot.revision)
+        });
+        if (render_changed || viewer_behind)
             && let Some(viewer) = &self.viewer
             // A drag's newer step may have reached it already (`feed_drag`).
             && viewer
@@ -8216,7 +8221,7 @@ impl Controller {
         cx.spawn(async move |this, cx| {
             let result = answer.await;
             let _ = this.update(cx, |controller, cx| {
-                controller.refresh_compile_publication();
+                controller.refresh(cx);
                 let succeeded = match result {
                     Some(Ok(ack)) => match ack.reply {
                         Reply::Throw(error) => {

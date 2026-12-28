@@ -344,7 +344,7 @@ impl Controller {
             let _ = (version, title, retry);
             if self.builtins.undoing_turn == document {
                 self.builtins.undoing_turn = None;
-                self.refresh_compile_publication();
+                self.refresh(cx);
                 self.message = message;
                 cx.notify();
             }
