@@ -738,7 +738,14 @@ fn render<H: ShaderPanelController>(
         )))
         .child(
             button("shader-compile", "Compile")
-                .tooltip(pm_shell::view::tooltip(&t, "Compile · ⌘Return"))
+                .tooltip(pm_shell::view::tooltip(
+                    &t,
+                    if cfg!(target_os = "linux") {
+                        format!("Compile · {}", pm_shell::menu::linux_shortcut("cmd+enter"))
+                    } else {
+                        "Compile · ⌘Return".to_owned()
+                    },
+                ))
                 .on_click(cx.listener(|v, _, _, cx| v.shader_compile(cx))),
         );
     div()
@@ -748,7 +755,7 @@ fn render<H: ShaderPanelController>(
         .flex()
         .flex_col()
         .on_key_down(cx.listener(|v, e: &KeyDownEvent, _, cx| {
-            if e.keystroke.key == "enter" && e.keystroke.modifiers.platform {
+            if e.keystroke.key == "enter" && e.keystroke.modifiers.secondary() {
                 v.shader_compile(cx);
                 cx.stop_propagation();
             }

@@ -2234,6 +2234,7 @@ impl SurfaceView {
             });
             if matches!(kind, crate::v4_control::Kind::Push) {
                 let label = pm_surface::kit::accessible_label(&self.publication.surface, node);
+                let label = pm_shell::strings::linux_copy(&pm_shell::strings::key_names(&label)).into_owned();
                 control.update(cx, |v, cx| v.retitle(&label, cx));
             }
             let options = match &segmented {
@@ -2261,9 +2262,11 @@ impl SurfaceView {
         }
         // A push button without a `label` is titled with its text.
         let label = if matches!(kind, crate::v4_control::Kind::Push) {
-            pm_surface::kit::accessible_label(&self.publication.surface, node)
+            let raw = pm_surface::kit::accessible_label(&self.publication.surface, node);
+            pm_shell::strings::linux_copy(&pm_shell::strings::key_names(&raw)).into_owned()
         } else {
-            node.props.get("label").and_then(Value::as_str).unwrap_or("").to_owned()
+            let raw = node.props.get("label").and_then(Value::as_str).unwrap_or("");
+            pm_shell::strings::linux_copy(&pm_shell::strings::key_names(raw)).into_owned()
         };
         let label = label.as_str();
         let placeholder = node
@@ -8823,9 +8826,10 @@ impl Render for Tooltip {
         let t = &self.tokens;
         // Line 1 names the thing (with its shortcut); an optional line 2,
         // after a newline, says what it does (HIG help tags), in secondary.
-        let (name, help) = match self.title.split_once('\n') {
+        let display_title = pm_shell::strings::linux_copy(&pm_shell::strings::key_names(&self.title)).into_owned();
+        let (name, help) = match display_title.split_once('\n') {
             Some((name, help)) => (SharedString::from(name.to_owned()), Some(help.to_owned())),
-            None => (self.title.clone(), None),
+            None => (SharedString::from(display_title), None),
         };
         let help_color = self
             .resolved

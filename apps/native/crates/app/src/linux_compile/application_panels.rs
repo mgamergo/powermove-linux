@@ -28,6 +28,7 @@ fn panel_menu_rows(
         let Some(label) = row["label"].as_str() else {
             continue;
         };
+        let label = pm_shell::strings::linux_copy(&pm_shell::strings::key_names(label)).into_owned();
         if let Some(children) = row["children"].as_array() {
             rows.push(pm_shell::MenuEntry::submenu(
                 label,

@@ -2497,11 +2497,15 @@ impl Render for Tip {
         div().pt(px(t.space.md)).pl(px(t.space.xs)).child(bubble)
     }
 }
-/// The keys a tooltip names, as this platform's keyboard names them.
+/// The keys and platform wording a tooltip names, for this platform.
 fn key_names(text: SharedString) -> SharedString {
-    match crate::strings::key_names(&text) {
-        std::borrow::Cow::Owned(text) => text.into(),
-        std::borrow::Cow::Borrowed(_) => text,
+    let keyed = crate::strings::key_names(&text);
+    match crate::strings::linux_copy(&keyed) {
+        std::borrow::Cow::Owned(out) => out.into(),
+        std::borrow::Cow::Borrowed(_) => match keyed {
+            std::borrow::Cow::Owned(out) => out.into(),
+            std::borrow::Cow::Borrowed(_) => text,
+        },
     }
 }
 /// A tooltip builder naming a control's action.

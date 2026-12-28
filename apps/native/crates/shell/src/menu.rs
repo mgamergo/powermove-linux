@@ -369,6 +369,9 @@ pub(crate) const TOOLS: [(&str, &str, &str); 8] = [
     ("toolAnchor", "scope", "Anchor (Y)"),
     ("toolShape", "square.on.circle", "Shape (Q)"),
     ("toolPen", "pencil.tip", "Pen (G)"),
+    #[cfg(target_os = "linux")]
+    ("toolText", "textformat", "Text (Ctrl+T)"),
+    #[cfg(not(target_os = "linux"))]
     ("toolText", "textformat", "Text (⌘T)"),
     ("toolHand", "hand.raised", "Hand (H)"),
     ("toolZoom", "magnifyingglass", "Zoom (Z)"),
@@ -393,7 +396,11 @@ pub const TIMELINE_TOOLS: [(&str, &str, &str, &str, &str); 3] = [
         "Roll",
         "",
         "timeline.trim",
-        "Or ⌥-drag a cut with the Select tool",
+        if cfg!(target_os = "linux") {
+            "Or Alt-drag a cut with the Select tool"
+        } else {
+            "Or ⌥-drag a cut with the Select tool"
+        },
     ),
 ];
 /// The native timeline's edit tools in Timeline ▸ Tools, displaying shortcuts from the active keymap.

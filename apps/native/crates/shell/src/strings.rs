@@ -71,12 +71,23 @@ pub fn key_names(text: &str) -> Cow<'_, str> {
         };
         if !alone {
             out.push('+');
+            if chars.clone().take(6).eq("Return".chars()) {
+                for _ in 0..6 {
+                    chars.next();
+                }
+                out.push_str("Enter");
+                continue;
+            }
             let named = match key {
                 Some('↩') => "Enter",
                 Some('⌫') => "Backspace",
                 Some('⌦') => "Delete",
                 Some('⎋') => "Escape",
                 Some('⇥') => "Tab",
+                Some('←') => "Left",
+                Some('→') => "Right",
+                Some('↑') => "Up",
+                Some('↓') => "Down",
                 _ => continue,
             };
             chars.next();
@@ -87,6 +98,25 @@ pub fn key_names(text: &str) -> Cow<'_, str> {
 }
 #[cfg(not(target_os = "linux"))]
 pub fn key_names(text: &str) -> Cow<'_, str> {
+    Cow::Borrowed(text)
+}
+
+/// Rewrites macOS-specific nouns ("Finder", "this Mac") to Linux wording.
+#[cfg(target_os = "linux")]
+pub fn linux_copy(text: &str) -> Cow<'_, str> {
+    if !text.contains("Finder") && !text.contains("this Mac") {
+        return Cow::Borrowed(text);
+    }
+    Cow::Owned(
+        text.replace("Show in Finder", "Show in Files")
+            .replace("in Finder", "in Files")
+            .replace("Finder", "Files")
+            .replace("on this Mac", "on this computer")
+            .replace("this Mac", "this computer"),
+    )
+}
+#[cfg(not(target_os = "linux"))]
+pub fn linux_copy(text: &str) -> Cow<'_, str> {
     Cow::Borrowed(text)
 }
 

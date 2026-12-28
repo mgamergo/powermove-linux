@@ -1824,7 +1824,8 @@ fn compile(
                 words.to_owned().into()
             } else {
                 let words = pm_shell::strings::apply(words);
-                pm_shell::strings::key_names(&words).into_owned().into()
+                let words = pm_shell::strings::key_names(&words);
+                pm_shell::strings::linux_copy(&words).into_owned().into()
             })
         } else if component == Some(Component::PopUpButton) {
             popup_title(node)

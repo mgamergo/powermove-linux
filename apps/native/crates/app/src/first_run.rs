@@ -1702,6 +1702,9 @@ fn steps_outline(current: Option<usize>) -> pm_shell::welcome::Outline {
         notes: [
             "Your Powermove account.",
             "It builds what you ask for, in the editor.",
+            #[cfg(target_os = "linux")]
+            "Captions and transcripts, on this computer.",
+            #[cfg(not(target_os = "linux"))]
             "Captions and transcripts, on this Mac.",
         ]
         .map(str::to_owned)
@@ -1787,9 +1790,20 @@ fn recent_frame(recent: &Recent) -> Frame {
             surface: "N001".into(),
             title: "Recent work couldn’t come in".into(),
             line: match low_disk {
-                Some((needed, available)) => format!(
-                    "It needs {needed} free on this Mac, and there’s {available}. Nothing in the original app changed. You can try again from Settings › Storage."
-                ),
+                Some((needed, available)) => {
+                    #[cfg(target_os = "linux")]
+                    {
+                        format!(
+                            "It needs {needed} free on this computer, and there’s {available}. Nothing in the original app changed. You can try again from Settings › Storage."
+                        )
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        format!(
+                            "It needs {needed} free on this Mac, and there’s {available}. Nothing in the original app changed. You can try again from Settings › Storage."
+                        )
+                    }
+                }
                 None => format!(
                     "{reason} Nothing in the original app changed. You can try again from Settings › Storage."
                 ),

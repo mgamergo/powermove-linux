@@ -105,7 +105,17 @@ fn copy(status: &AgentStatus) -> String {
     } else if status.attention {
         "Needs your answer".into()
     } else if status.paused {
-        "Paused · ⇧⌘. to resume".into()
+        #[cfg(target_os = "linux")]
+        {
+            format!(
+                "Paused · {} to resume",
+                crate::menu::linux_shortcut("cmd+shift+.")
+            )
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            "Paused · ⇧⌘. to resume".into()
+        }
     } else if status.held {
         "Waiting for you to finish".into()
     } else {
