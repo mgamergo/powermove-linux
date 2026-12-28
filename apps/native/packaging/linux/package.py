@@ -114,7 +114,7 @@ def stage_transcribe(work, archive):
     return work / "package"
 
 
-def stage_payload(stage, binary_dir, speech):
+def stage_payload(stage, binary_dir, speech, notices=None):
     usr = stage / "usr"
     binaries = [APP_BINARY, *HELPERS]
     for name in binaries:
@@ -135,6 +135,8 @@ def stage_payload(stage, binary_dir, speech):
     copy_file(HERE / f"{APP_ID}.xml", usr / "share/mime/packages" / f"{APP_ID}.xml")
     copy_tree(HERE / "icons/hicolor", usr / "share/icons/hicolor")
     copy_file(ROOT / "LICENSE", usr / "share/doc/powermove/copyright")
+    if notices is not None:
+        copy_tree(notices, usr / "share/doc/powermove")
     write_payload_launcher(stage / "powermove")
     write_executable(
         stage / "install.sh",
@@ -315,6 +317,7 @@ def parse_args():
     parser.add_argument("--appimage-runtime", type=Path, default=os.environ.get("APPIMAGETOOL_RUNTIME_FILE"), help="type2-runtime file for appimagetool; otherwise it downloads its runtime")
     parser.add_argument("--require-appimage", action="store_true", help="fail instead of only writing the tarball when appimagetool is unavailable")
     parser.add_argument("--transcribe-archive", type=Path, help="use the pinned Linux transcribe.cpp tarball from disk instead of downloading it")
+    parser.add_argument("--notices", type=Path, help="directory of third-party notices to ship under usr/share/doc/powermove")
     return parser.parse_args()
 
 
@@ -332,7 +335,7 @@ def main():
         temporary = Path(temporary)
         staged = temporary / PACKAGE_BASENAME
         staged.mkdir()
-        stage_payload(staged, binary_dir, stage_transcribe(temporary, args.transcribe_archive))
+        stage_payload(staged, binary_dir, stage_transcribe(temporary, args.transcribe_archive), args.notices)
         tarball = output / f"{PACKAGE_BASENAME}.tar.gz"
         deterministic_tar(staged, tarball)
         print(f"wrote {tarball}")

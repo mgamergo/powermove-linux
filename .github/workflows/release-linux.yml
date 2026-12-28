@@ -1,0 +1,255 @@
+# Builds the Linux packages on instabox machines and leaves them on a DRAFT
+# release. Manual only: a person checks the draft's files and publishes it,
+# which is what creates the tag. The macOS release is release-v2.yml.
+name: Release Linux
+on:
+  push: # TEMPORARY: proves the build on this branch
+    branches: [release/linux-v1.1.0]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version (x.y.z), as in apps/native/crates/app/Cargo.toml
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: release-linux
+  cancel-in-progress: false
+env:
+  VERSION: ${{ inputs.version || '1.1.0' }}
+jobs:
+  package:
+    name: package (${{ matrix.distro }})
+    strategy:
+      matrix:
+        include:
+          - distro: ubuntu-26.04
+            image: mirror.gcr.io/library/ubuntu:26.04
+            tarball: powermove-linux-x86_64.tar.gz
+          # Arch and Omarchy ship newer FFmpeg and OpenEXR libraries than Ubuntu,
+          # so they need their own build.
+          - distro: arch
+            image: mirror.gcr.io/library/archlinux:base-devel
+            tarball: powermove-linux-x86_64-arch.tar.gz
+    runs-on: instabox-xlarge
+    timeout-minutes: 90
+    container:
+      image: ${{ matrix.image }}
+      volumes:
+        - /var/ci/target:/target
+    defaults:
+      run:
+        shell: bash --noprofile --norc -eo pipefail {0}
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_TARGET_DIR: /target/release-linux
+      CARGO_PROFILE_RELEASE_STRIP: symbols
+      PM_FFMPEG_DIR: /usr
+      PM_BUILD_COMMIT: ${{ github.sha }}
+      LANG: C.UTF-8
+    steps:
+      - name: Ubuntu packages
+        if: matrix.distro == 'ubuntu-26.04'
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/ubuntu.sources
+          apt-get update
+          apt-get install --yes --no-install-recommends \
+            ca-certificates curl git python3 rustup unzip xz-utils file dpkg-dev \
+            build-essential pkg-config clang libclang-dev libpipewire-0.3-dev cmake \
+            libdbus-1-dev libavcodec-dev libavformat-dev libavutil-dev libswscale-dev ffmpeg \
+            libdav1d-dev libopenexr-dev libturbojpeg0-dev libasound2-dev \
+            libfontconfig1-dev fonts-dejavu-core libwayland-dev libxcb1-dev libxcb-xkb-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libvulkan1 mesa-vulkan-drivers
+      - name: Arch packages
+        if: matrix.distro == 'arch'
+        run: |
+          pacman -Syu --noconfirm --needed \
+            git python rustup unzip clang cmake dav1d openexr imath libjpeg-turbo ffmpeg \
+            libpipewire alsa-lib fontconfig ttf-dejavu wayland libxcb libxkbcommon \
+            libxkbcommon-x11 vulkan-icd-loader vulkan-swrast dbus curl
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+      - name: Version and toolchains
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          [[ $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          grep -qx "version = \"$VERSION\"" apps/native/crates/app/Cargo.toml
+          grep -q "<release version=\"$VERSION\"" apps/native/packaging/linux/com.powermove.native.metainfo.xml
+          rustup toolchain install 1.96.1 --profile minimal
+          apps/native/vendor/fx/install-zig.sh
+          (cd apps/native/js/v4 && bun install --frozen-lockfile)
+      # pm-shell embeds its manifest path for an optional artwork lookup. Give it
+      # the same public path that the remapped sources have.
+      - name: Reproducible source paths
+        run: |
+          cat > /usr/local/bin/normalize-shell-path <<'SH'
+          #!/bin/sh
+          if [ "${CARGO_PKG_NAME:-}" = pm-shell ] && [ "${CARGO_CRATE_NAME:-}" = pm_shell ]; then
+            export CARGO_MANIFEST_DIR=/src/powermove/apps/native/crates/shell
+          fi
+          exec "$@"
+          SH
+          chmod +x /usr/local/bin/normalize-shell-path
+          {
+            echo "RUSTC_WRAPPER=/usr/local/bin/normalize-shell-path"
+            echo "RUSTFLAGS=--remap-path-prefix=$HOME=/build --remap-path-prefix=$HOME/.cargo=/cargo --remap-path-prefix=$PWD=/src/powermove"
+            echo "CFLAGS=-ffile-prefix-map=$HOME=/build -ffile-prefix-map=$PWD=/src/powermove"
+            echo "CXXFLAGS=-ffile-prefix-map=$HOME=/build -ffile-prefix-map=$PWD=/src/powermove"
+            echo "SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)"
+          } >> "$GITHUB_ENV"
+      - name: Pinned AppImage tools
+        if: matrix.distro == 'ubuntu-26.04'
+        run: |
+          mkdir -p /opt/appimage && cd /opt/appimage
+          curl --fail --silent --show-error --location -o appimagetool https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
+          curl --fail --silent --show-error --location -o runtime https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64
+          sha256sum --check <<'SUMS'
+          ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0  appimagetool
+          2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d  runtime
+          SUMS
+          chmod +x appimagetool
+          { echo "APPIMAGETOOL=$PWD/appimagetool"; echo "APPIMAGETOOL_RUNTIME_FILE=$PWD/runtime"; } >> "$GITHUB_ENV"
+      # The packages carry the distribution's GPL FFmpeg programs, so the release
+      # has to offer the source of exactly those builds.
+      - name: Third-party notices and sources
+        run: |
+          cargo +1.96.1 fetch --locked --target x86_64-unknown-linux-gnu --manifest-path apps/native/Cargo.toml
+          cargo +1.96.1 fetch --locked --target x86_64-unknown-linux-gnu --manifest-path engine/Cargo.toml
+          python3 apps/native/packaging/linux/third_party.py --version "$VERSION" --output "$PWD/sources"
+          ffmpeg_sources=$PWD/sources/ffmpeg-${{ matrix.distro }}
+          mkdir -p "$ffmpeg_sources" sources/notices/ffmpeg
+          cd "$ffmpeg_sources"
+          if [ "${{ matrix.distro }}" = arch ]; then
+            package=$(pacman -Q ffmpeg | cut -d' ' -f2)
+            upstream=${package#*:}
+            upstream=${upstream%-*}
+            curl --fail --silent --show-error --location -o ffmpeg-arch-packaging.tar.gz \
+              "https://gitlab.archlinux.org/archlinux/packaging/packages/ffmpeg/-/archive/${package/:/-}/ffmpeg-${package/:/-}.tar.gz"
+            curl --fail --silent --show-error --location --remote-name-all \
+              "https://ffmpeg.org/releases/ffmpeg-$upstream.tar.xz" "https://ffmpeg.org/releases/ffmpeg-$upstream.tar.xz.asc"
+            archive=ffmpeg-$upstream.tar.xz
+          else
+            package=$(dpkg-query -W -f='${Version}' ffmpeg)
+            apt-get source --download-only "ffmpeg=$package"
+            archive=$(ls ffmpeg_*.orig.tar.xz)
+          fi
+          tar -xJf "$archive" --strip-components=1 -C "$GITHUB_WORKSPACE/sources/notices/ffmpeg" \
+            --wildcards '*/COPYING.*' '*/LICENSE.md'
+          [ ! -f /usr/share/doc/ffmpeg/copyright ] || cp /usr/share/doc/ffmpeg/copyright "$GITHUB_WORKSPACE/sources/notices/ffmpeg/ubuntu-copyright"
+          {
+            echo "These packages include the unmodified ffmpeg and ffprobe programs from ${{ matrix.distro }},"
+            echo "package ffmpeg $package. Their source and packaging files are in the third-party"
+            echo "source archive at https://github.com/$GITHUB_REPOSITORY/releases/tag/v$VERSION"
+            echo
+            ffmpeg -version
+          } > "$GITHUB_WORKSPACE/sources/notices/ffmpeg/build.txt"
+          sha256sum ./* > SHA256SUMS
+      - name: Build and package
+        run: |
+          python3 apps/native/packaging/linux/package.py --output dist/linux --notices sources/notices \
+            ${{ matrix.distro == 'ubuntu-26.04' && '--require-appimage' || '' }}
+          [ -f "dist/linux/${{ matrix.tarball }}" ] || mv dist/linux/powermove-linux-x86_64.tar.gz "dist/linux/${{ matrix.tarball }}"
+          ls -la dist/linux
+      - name: Check the packages
+        run: |
+          # wgpu needs a driver; software Vulkan is the only one here.
+          export VK_DRIVER_FILES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1)
+          work=$(mktemp -d)
+          tar -xzf "dist/linux/${{ matrix.tarball }}" -C "$work"
+          "$work/powermove-linux-x86_64/install.sh" "$work/prefix" > /dev/null
+          binary=$work/prefix/lib/powermove/powermove-native
+          if ldd "$binary" | grep 'not found'; then exit 1; fi
+          if grep -q -a -F "$GITHUB_WORKSPACE" "$binary"; then echo "::error::build paths in the binary"; exit 1; fi
+          grep -q -a -F "$GITHUB_SHA" "$binary"
+          cp engine/crates/pm-model/tests/fixtures/containers/pmv3.pmv "$work/project.pmv"
+          check() {
+            local name=$1; shift
+            timeout 120 "$@" --export "$work/project.pmv" "$work/$name.png"
+            timeout 120 "$@" --export "$work/project.pmv" "$work/$name.mp4"
+            ffprobe -v error -show_entries stream=codec_name,width,height,duration -of csv=p=0 "$work/$name.mp4" | tee "$work/$name.txt"
+            grep -q '^h264,64,36,2.0' "$work/$name.txt"
+          }
+          check prefix "$work/prefix/bin/powermove"
+          if [ -f dist/linux/Powermove-x86_64.AppImage ]; then
+            APPIMAGE_EXTRACT_AND_RUN=1 check appimage "$PWD/dist/linux/Powermove-x86_64.AppImage"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package-${{ matrix.distro }}
+          path: dist/linux/*
+          compression-level: 0
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sources-${{ matrix.distro }}
+          path: sources/*
+          if-no-files-found: error
+  draft:
+    name: draft release
+    needs: package
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: instabox-small
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash --noprofile --norc -eo pipefail {0}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: in
+      - name: Assemble
+        run: |
+          mkdir -p out sources/notices sources/rust
+          mv in/package-*/* out/
+          cp in/sources-ubuntu-26.04/notices/Third-party-notices.txt sources/notices/
+          cp in/sources-ubuntu-26.04/rust/* sources/rust/
+          for distro in ubuntu-26.04 arch; do
+            mv "in/sources-$distro/ffmpeg-$distro" sources/
+            mv "in/sources-$distro/notices/ffmpeg" "sources/notices/ffmpeg-$distro"
+          done
+          curl --fail --silent --show-error --location -o sources/type2-runtime.tar.gz \
+            https://github.com/AppImage/type2-runtime/archive/dd6cebedcbddde9c82f89b011e8e1d40b6e43868.tar.gz
+          cat > sources/README.txt <<TXT
+          Powermove for Linux v$VERSION
+          Third-party sources and build information
+
+          Powermove's own source, the vendored components, the lockfiles and the
+          packaging scripts: https://github.com/$GITHUB_REPOSITORY/tree/v$VERSION
+          The packages were built from commit $GITHUB_SHA by
+          .github/workflows/release-linux.yml, which records every build step.
+
+          ffmpeg-ubuntu-26.04, ffmpeg-arch
+            Source and distribution packaging of the unmodified ffmpeg and ffprobe
+            programs in each package. notices/ffmpeg-*/build.txt has their versions
+            and configure options. Build with dpkg-buildpackage and makepkg.
+          rust
+            Unmodified sources of the Rust crates under the Mozilla Public License,
+            checked against the Cargo lockfiles. A .crate file is a .tar.gz archive.
+          type2-runtime.tar.gz
+            Source of the AppImage runtime (release 20251108).
+          notices
+            License texts of the bundled components.
+
+          The transcribe.cpp runtime ships with its licenses in the packages, under
+          transcribe/licenses. Speech models are downloaded only on request.
+          TXT
+          tar --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 \
+            -czf "out/powermove-linux-v$VERSION-third-party-sources.tar.gz" sources
+          cd out
+          sha256sum ./* | sed 's|\./||' > SHA256SUMS
+          cat SHA256SUMS
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v$VERSION" out/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --draft --title "Powermove for Linux v$VERSION" --notes "Draft. Check the files before publishing."
