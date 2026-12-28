@@ -9822,17 +9822,20 @@ impl SurfaceView {
                 + row
                 + tokens.metrics.text_padding;
             #[cfg(target_os = "linux")]
-            if self.prepared.semantics.contains_key("agent-connect") {
-                let connect = self.agent_connect_height.get();
-                if connect > 0. {
-                    let full = connect + tokens.metrics.gap + tokens.metrics.inset + tokens.space.md;
-                    let win_h = self.last_window_height.get();
-                    let extra = if win_h > 0. {
-                        (win_h - 760.).clamp(56.0_f32.min(full), full)
-                    } else {
-                        full
-                    };
-                    needed += extra;
+            {
+                needed += tokens.space.md;
+                if self.prepared.semantics.contains_key("agent-connect") {
+                    let connect = self.agent_connect_height.get();
+                    if connect > 0. {
+                        let full = connect + tokens.metrics.gap + tokens.metrics.inset;
+                        let win_h = self.last_window_height.get();
+                        let extra = if win_h > 0. {
+                            (win_h - 760.).clamp(56.0_f32.min(full), full)
+                        } else {
+                            full
+                        };
+                        needed += extra;
+                    }
                 }
             }
             minimum.max(needed)

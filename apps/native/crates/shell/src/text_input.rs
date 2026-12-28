@@ -1488,6 +1488,10 @@ impl Render for TextInputView {
                         {
                             let y_pad = ((bounds.size.height - line_height) / 2.).max(px(0.));
                             bounds.origin.y += y_pad;
+                        } else {
+                            let caret_bottom = position(cursor)
+                                .map_or(px(0.), |p| p.y + line_height - bounds.size.height);
+                            bounds.origin.y -= caret_bottom.max(px(0.));
                         }
                         let paint_text = |window: &mut Window| {
                                 if focused {
