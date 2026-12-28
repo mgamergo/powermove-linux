@@ -1189,35 +1189,50 @@ fn render(
     let Some(layer) =
         backing::choose_layer(&doc.layers, &selected, v.captions.chosen.as_deref()).cloned()
     else {
+        let hover = c.hover;
         let button = |label: &'static str, command: &'static str| {
             div()
                 .id(command)
                 .role(Role::Button)
                 .aria_label(label)
+                .flex_none()
                 .h(px(m.control))
-                .px(px(m.inset))
+                .px(px(t.space.lg))
                 .flex()
                 .items_center()
+                .justify_center()
+                .whitespace_nowrap()
                 .rounded(px(m.control_radius))
-                .bg(rgb(c.field))
-                .text_size(px(ty.reading))
+                .bg(rgb(c.raised))
+                .border_1()
+                .border_color(rgb(c.separator))
+                .cursor_pointer()
+                .hover_style(move |s| s.bg(rgb(hover)))
+                .text_size(px(ty.label))
+                .font_weight(FontWeight(ty.medium_weight))
                 .text_color(rgb(c.text))
                 .child(label)
                 .on_click(cx.listener(move |v, _, window, cx| {
                     v.captions_command(command, window, cx);
                 }))
         };
-        return pm_shell::view::empty_state(
+        return pm_shell::kit::empty_state(
             &t,
+            "captions.bubble",
             "No Captions",
             "Import an SRT or WebVTT file, or select a clip and generate captions from its speech.",
         )
+        .w_full()
         .h(px(height))
+        .justify_center()
+        .p(px(m.inset))
         .child(
             div()
-                .mt(px(m.gap))
+                .mt(px(t.space.sm))
                 .flex()
-                .gap(px(m.gap))
+                .flex_wrap()
+                .justify_center()
+                .gap(px(t.space.md))
                 .child(button("Import…", "importCaptions"))
                 .child(button("Generate", "generateCaptions")),
         )
@@ -1336,6 +1351,8 @@ fn render(
                         .px(px(m.inset))
                         .relative()
                         .when(on, |d| d.bg(wash))
+                        .when(!on, |d| d.hover_style(|s| s.bg(rgb(c.hover))))
+                        .cursor_pointer()
                         .when(cursor == Some(position), |d| {
                             d.border_1().border_color(rgb(c.focus))
                         })
@@ -1417,25 +1434,54 @@ fn render(
         )
     });
     let list_body = if layer.cues.is_empty() {
-        div()
-            .flex_1()
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_size(px(ty.reading))
-            .text_color(rgb(c.secondary))
-            .child("This captions layer is empty.")
-            .into_any_element()
+        let hover = c.hover;
+        pm_shell::kit::empty_state(
+            &t,
+            "captions.bubble",
+            "No Captions in Layer",
+            "This captions layer is empty.",
+        )
+        .flex_1()
+        .w_full()
+        .justify_center()
+        .p(px(m.inset))
+        .child(
+            div()
+                .id("captions-empty-add")
+                .role(Role::Button)
+                .aria_label("Add at Playhead")
+                .mt(px(t.space.sm))
+                .h(px(m.control))
+                .px(px(t.space.lg))
+                .flex()
+                .items_center()
+                .rounded(px(m.control_radius))
+                .bg(rgb(c.raised))
+                .border_1()
+                .border_color(rgb(c.separator))
+                .cursor_pointer()
+                .hover_style(move |s| s.bg(rgb(hover)))
+                .text_size(px(ty.label))
+                .font_weight(FontWeight(ty.medium_weight))
+                .text_color(rgb(c.text))
+                .child("Add at Playhead")
+                .on_click(cx.listener(|v, _, window, cx| {
+                    v.captions_command("addCaption", window, cx);
+                })),
+        )
+        .into_any_element()
     } else if shown.is_empty() {
-        div()
-            .flex_1()
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_size(px(ty.reading))
-            .text_color(rgb(c.secondary))
-            .child(format!("No captions match “{}”", v.captions.query.trim()))
-            .into_any_element()
+        pm_shell::kit::empty_state(
+            &t,
+            "magnifyingglass",
+            "No Matching Captions",
+            &format!("No captions match “{}”", v.captions.query.trim()),
+        )
+        .flex_1()
+        .w_full()
+        .justify_center()
+        .p(px(m.inset))
+        .into_any_element()
     } else {
         div()
             .flex_1()
@@ -1493,6 +1539,7 @@ fn render(
                     .context_menu(&entries, f32::from(at.x), f32::from(at.y));
             }))
     });
+    let actions_hover = c.hover;
     let actions = div()
         .id("caption-actions")
         .role(Role::Button)
@@ -1500,11 +1547,18 @@ fn render(
         .tooltip(pm_shell::view::tooltip(&t, "Caption Actions"))
         .flex_none()
         .size(px(m.hit))
+        .rounded(px(m.inner_radius))
+        .cursor_pointer()
+        .hover_style(move |s| s.bg(rgb(actions_hover)))
         .flex()
         .items_center()
         .justify_center()
         .child(pm_shell::symbol::symbol(
-            "ellipsis.circle",
+            if cfg!(target_os = "linux") {
+                "ellipsis"
+            } else {
+                "ellipsis.circle"
+            },
             m.symbol_panel,
             pm_shell::symbol::Weight::Medium,
             c.secondary,
@@ -1575,10 +1629,10 @@ fn render(
         .child(
             div()
                 .mx(px(m.inset))
-                .mt(px(m.gap))
+                .mt(px(m.inset))
                 .flex()
                 .items_center()
-                .gap(px(m.gap))
+                .gap(px(t.space.md))
                 // The kit's search field (`Kit::search`): the wash with no
                 // edge, a magnifier, the native field.
                 .child(
@@ -1599,7 +1653,7 @@ fn render(
                             c.muted,
                             window,
                         ))
-                        .child(div().flex_1().min_w(px(0.)).child(search)),
+                        .child(div().flex_1().min_w(px(0.)).h_full().child(search)),
                 )
                 .child(actions),
         )

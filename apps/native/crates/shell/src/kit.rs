@@ -57,6 +57,53 @@ pub fn dismiss_menu_on_press(
 pub fn ink(rgb: u32, alpha: f32) -> Rgba {
     rgba((rgb << 8) | (alpha.clamp(0., 1.) * 255.).round() as u32)
 }
+
+#[cfg(target_os = "linux")]
+fn linux_control_symbol(name: &str, points: f32, color: u32) -> AnyElement {
+    match name {
+        "checkmark" => canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                let at = |x: f32, y: f32| bounds.origin + point(px(x * points), px(y * points));
+                let mut builder = PathBuilder::stroke(px((points * 0.16).max(1.3)));
+                builder.move_to(at(0.16, 0.54));
+                builder.line_to(at(0.41, 0.78));
+                builder.line_to(at(0.84, 0.24));
+                if let Ok(path) = builder.build() {
+                    window.paint_path(path, rgb(color));
+                }
+            },
+        )
+        .flex_none()
+        .size(px(points))
+        .into_any_element(),
+        "chevron.up.chevron.down" => canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                let at = |x: f32, y: f32| bounds.origin + point(px(x * points), px(y * points));
+                let stroke = px((points * 0.12).max(1.2));
+                let mut up = PathBuilder::stroke(stroke);
+                up.move_to(at(0.24, 0.36));
+                up.line_to(at(0.50, 0.14));
+                up.line_to(at(0.76, 0.36));
+                if let Ok(path) = up.build() {
+                    window.paint_path(path, rgb(color));
+                }
+                let mut down = PathBuilder::stroke(stroke);
+                down.move_to(at(0.24, 0.64));
+                down.line_to(at(0.50, 0.86));
+                down.line_to(at(0.76, 0.64));
+                if let Ok(path) = down.build() {
+                    window.paint_path(path, rgb(color));
+                }
+            },
+        )
+        .flex_none()
+        .size(px(points))
+        .into_any_element(),
+        _ => div().flex_none().size(px(points)).into_any_element(),
+    }
+}
 /// A value well's edge: a hairline inside it, and light along its top on a
 /// dark panel, so it reads as set into the panel. All inside the well: a
 /// panel is translucent, and an outer shadow would show through the fill.
@@ -379,6 +426,9 @@ impl Kit {
                 .flex_none()
                 .size(px(points))
                 .into_any_element(),
+            #[cfg(target_os = "linux")]
+            None => linux_control_symbol(name, points, color),
+            #[cfg(not(target_os = "linux"))]
             None => div().flex_none().size(px(points)).into_any_element(),
         }
     }
@@ -504,6 +554,7 @@ impl Kit {
                 t.space.lg
             }))
             .rounded(px(m.control_radius))
+            .whitespace_nowrap()
             .text_role(t, Text::Label)
             .text_color(rgb(fg))
             .role(Role::Button)
@@ -675,21 +726,37 @@ impl Kit {
         let c = &t.colors;
         let k = key(&id);
         let resolved = self.resolve_control("switch", "panel", "kit.switch", id.as_ref());
+        #[cfg(target_os = "linux")]
+        let (w, h, pad): (f32, f32, f32) = (36., 20., 2.);
+        #[cfg(not(target_os = "linux"))]
         let (w, h, pad): (f32, f32, f32) = (36., 19., 2.);
         let at = animate(&self.values, k, f32::from(on), t.spring(Preset::Layout)).clamp(-0.1, 1.1);
         let values = self.values.clone();
+        #[cfg(target_os = "linux")]
+        let (knob, knob_w) = (h - 2. * pad, h - 2. * pad);
+        #[cfg(not(target_os = "linux"))]
         // The system knob is a capsule about 0.6 of the track wide.
         let (knob, knob_w) = (h - 2. * pad, (w * 0.6).round());
+        #[cfg(target_os = "linux")]
+        let off_bg = resolved.fill.unwrap_or(c.fill_strong);
+        #[cfg(not(target_os = "linux"))]
         let off_bg = resolved.fill.unwrap_or_else(|| pm_design::mix(c.panel, c.text, 0.18));
+        #[cfg(target_os = "linux")]
+        let on_bg = resolved.selected_fill.or(resolved.accent).unwrap_or(c.accent);
+        #[cfg(not(target_os = "linux"))]
         let on_bg = resolved.selected_fill.or(resolved.accent).unwrap_or(c.text);
         let track_bg = pm_design::mix(off_bg, on_bg, at.clamp(0., 1.));
+        #[cfg(target_os = "linux")]
+        let knob_color = c.white;
+        #[cfg(not(target_os = "linux"))]
+        let knob_color = if on { c.panel } else { 0xffffff };
         let mut knob_div = div()
             .absolute()
             .top(px(pad))
             .left(px(pad + at * (w - knob_w - 2. * pad)))
             .w(px(knob_w))
             .h(px(knob))
-            .bg(rgb(if on { c.panel } else { 0xffffff }));
+            .bg(rgb(knob_color));
         if resolved.explicit_radius {
             knob_div = knob_div.rounded(px((resolved.radius - pad).max(0.)));
         } else {
@@ -733,6 +800,7 @@ impl Kit {
     pub fn check(&self, id: impl Into<SharedString>, on: bool, round: bool) -> Stateful<Div> {
         let (t, id) = (&self.t, id.into());
         let c = &t.colors;
+        #[cfg(not(target_os = "linux"))]
         let check = t.look_ink(Slot::checkbox_ink(on), Host::Kit).rgb;
         let size = 16.;
         let resolved = self
@@ -753,11 +821,21 @@ impl Kit {
             })
             .aria_toggled(if on { Toggled::True } else { Toggled::False });
         let d = if on {
+            #[cfg(target_os = "linux")]
+            let on_fill = resolved
+                .selected_fill
+                .or(resolved.accent)
+                .or(resolved.fill)
+                .unwrap_or(c.accent);
+            #[cfg(not(target_os = "linux"))]
             let on_fill = resolved
                 .selected_fill
                 .or(resolved.accent)
                 .or(resolved.fill)
                 .unwrap_or(check);
+            #[cfg(target_os = "linux")]
+            let mark_color = resolved.active_text_color.unwrap_or(c.selected_text);
+            #[cfg(not(target_os = "linux"))]
             let mark_color = resolved.active_text_color.unwrap_or(c.panel);
             d.bg(rgb(on_fill)).child(if round {
                 div()
@@ -769,6 +847,9 @@ impl Kit {
                 self.symbol("checkmark", 10., Weight::Semibold, mark_color)
             })
         } else {
+            #[cfg(target_os = "linux")]
+            let off = d.bg(rgb(resolved.fill.unwrap_or(c.field)));
+            #[cfg(not(target_os = "linux"))]
             let off = d.bg(match resolved.fill {
                 Some(fill) => rgb(fill),
                 None => ink(check, t.translucency.hover),
@@ -776,7 +857,11 @@ impl Kit {
             if resolved.shadow == Some(false) {
                 off
             } else {
-                off.shadow(vec![shadow(ink(check, 0.28), 0., 0., 0.5, true)])
+                #[cfg(target_os = "linux")]
+                let edge = shadow(ink(c.text, 0.24), 0., 0., t.metrics.border, true);
+                #[cfg(not(target_os = "linux"))]
+                let edge = shadow(ink(check, 0.28), 0., 0., 0.5, true);
+                off.shadow(vec![edge])
             }
         };
         framed(d, &resolved, 1., Styled::border).when(resolved.hidden, |d| d.hidden())
@@ -2412,11 +2497,15 @@ impl Render for Tip {
         div().pt(px(t.space.md)).pl(px(t.space.xs)).child(bubble)
     }
 }
-/// The keys a tooltip names, as this platform's keyboard names them.
+/// The keys and platform wording a tooltip names, for this platform.
 fn key_names(text: SharedString) -> SharedString {
-    match crate::strings::key_names(&text) {
-        std::borrow::Cow::Owned(text) => text.into(),
-        std::borrow::Cow::Borrowed(_) => text,
+    let keyed = crate::strings::key_names(&text);
+    match crate::strings::linux_copy(&keyed) {
+        std::borrow::Cow::Owned(out) => out.into(),
+        std::borrow::Cow::Borrowed(_) => match keyed {
+            std::borrow::Cow::Owned(out) => out.into(),
+            std::borrow::Cow::Borrowed(_) => text,
+        },
     }
 }
 /// A tooltip builder naming a control's action.

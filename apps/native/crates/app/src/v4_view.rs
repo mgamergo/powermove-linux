@@ -203,6 +203,19 @@ impl Outline {
     pub fn bind_surface(&self, surface: WeakEntity<crate::timeline_surface::TimelineSurface>) {
         *self.surface.borrow_mut() = Some(surface);
     }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn timecode_bounds(
+        &self,
+        right: Pixels,
+        width: Pixels,
+        cx: &App,
+    ) -> Option<Bounds<Pixels>> {
+        self.view
+            .borrow()
+            .as_ref()
+            .and_then(WeakEntity::upgrade)
+            .and_then(|v| v.read(cx).timeline_timecode_bounds(right, width))
+    }
     /// A timeline value readout drags as one kernel gesture on the surface.
     fn scrub_property(&self, layer: &str, path: &str, at: Point<Pixels>, cx: &mut App) -> bool {
         self.surface
@@ -768,6 +781,10 @@ pub struct SurfaceView {
     natural: Rc<Cell<f32>>,
     column_natural: Rc<Cell<f32>>,
     agent_composer_height: Rc<Cell<f32>>,
+    #[cfg(target_os = "linux")]
+    agent_connect_height: Rc<Cell<f32>>,
+    #[cfg(target_os = "linux")]
+    last_window_height: Cell<f32>,
     #[cfg(test)]
     pub renders: usize,
     #[cfg(test)]
@@ -1014,6 +1031,10 @@ impl SurfaceView {
             natural: Rc::new(Cell::new(0.)),
             column_natural: Rc::new(Cell::new(0.)),
             agent_composer_height: Rc::new(Cell::new(0.)),
+            #[cfg(target_os = "linux")]
+            agent_connect_height: Rc::new(Cell::new(0.)),
+            #[cfg(target_os = "linux")]
+            last_window_height: Cell::new(0.),
             #[cfg(test)]
             renders: 0,
             #[cfg(test)]
@@ -1670,6 +1691,8 @@ impl SurfaceView {
         self.scrolls.clear();
         self.follow.get_mut().clear();
         self.agent_composer_height.set(0.);
+        #[cfg(target_os = "linux")]
+        self.agent_connect_height.set(0.);
         self.leases.clear();
         self.option_sets.clear();
         self.focus.clear();
@@ -1865,7 +1888,9 @@ impl SurfaceView {
                 self.mount_glass_pill(id, spec, window, cx);
                 continue;
             }
-            let kind = (!view.hidden && !in_hidden_header(id) && self.appkit)
+            let kind = (!view.hidden
+                && !in_hidden_header(id)
+                && (self.appkit || cfg!(target_os = "linux")))
                 .then(|| control_kind(&self.publication.panel, node))
                 .flatten()
                 .filter(|_| !crate::v4_compile::segmented_well(&surface, node));
@@ -1892,6 +1917,7 @@ impl SurfaceView {
                     }
                 }
                 // Segmented controls own their Tab stop in the kit.
+                #[cfg(target_os = "macos")]
                 if !view.disabled
                     && view.tab_index.is_none_or(|t| t >= 0)
                     && !matches!(
@@ -1901,20 +1927,45 @@ impl SurfaceView {
                 {
                     self.focus.entry(id).or_insert_with(|| cx.focus_handle());
                 }
+                #[cfg(target_os = "linux")]
+                if self.publication.panel == "settings"
+                    && !view.disabled
+                    && view.tab_index.is_none_or(|t| t >= 0)
+                    && matches!(
+                        node.props
+                            .get("metadata")
+                            .and_then(|m| m.get("settingsLayout"))
+                            .and_then(Value::as_str),
+                        Some("shortcutButton" | "shortcutRecorder")
+                    )
+                {
+                    self.focus
+                        .entry(id)
+                        .or_insert_with(|| cx.focus_handle().tab_stop(true));
+                }
                 continue;
             }
             if !view.disabled
                 && (view.component.is_some_and(|c| c.interactive())
                     || view.tab_index.is_some_and(|v| v >= 0))
             {
-                self.focus.entry(id).or_insert_with(|| cx.focus_handle());
+                let tab_stop = cfg!(target_os = "linux")
+                    && self.publication.panel == "settings"
+                    && view.component == Some(Component::Segment);
+                self.focus
+                    .entry(id)
+                    .or_insert_with(|| cx.focus_handle().tab_stop(tab_stop));
             }
+            let mount_disabled_multiline = cfg!(target_os = "linux")
+                && view.disabled
+                && view.component == Some(Component::TextField)
+                && node.r#type == "textarea";
             if (!self.appkit && !cfg!(target_os = "linux"))
                 || !matches!(
                     view.component,
                     Some(Component::NumberField | Component::TextField)
                 )
-                || view.disabled
+                || (view.disabled && !mount_disabled_multiline)
             {
                 continue;
             }
@@ -1927,6 +1978,27 @@ impl SurfaceView {
         // Text fields and AppKit form controls keep their existing lifecycle.
         for (&id, handle) in &self.focus {
             if self.focus_events.contains(&id) {
+                continue;
+            }
+            #[cfg(target_os = "linux")]
+            if self.publication.panel == "settings" {
+                let focused = cx.on_focus(handle, window, move |_, window, cx| {
+                    cx.defer_in(window, |_, window, cx| {
+                        window.refresh();
+                        cx.notify();
+                    });
+                });
+                let blurred = cx.on_blur(handle, window, move |_, window, cx| {
+                    cx.defer_in(window, |_, window, cx| {
+                        window.refresh();
+                        cx.notify();
+                    });
+                });
+                self.subscriptions
+                    .entry(id)
+                    .or_default()
+                    .extend([focused, blurred]);
+                self.focus_events.insert(id);
                 continue;
             }
             let user_message = self.prepared.panel.agent_surface
@@ -2137,6 +2209,13 @@ impl SurfaceView {
             && (self.in_header(id) || crate::v4_compile::variant(node) == Some("glass"));
         let value = match &segmented {
             Some((_, selected, _)) => json!(selected),
+            #[cfg(target_os = "linux")]
+            None if matches!(kind, crate::v4_control::Kind::Search) => node
+                .input
+                .as_ref()
+                .map(|input| json!(input.displayed))
+                .or_else(|| node.props.get("value").cloned())
+                .unwrap_or(Value::Null),
             None => node.props.get("value").cloned().unwrap_or(Value::Null),
         };
         // A pop-up may title itself apart from its rows (`Fit (54 %)`).
@@ -2169,6 +2248,7 @@ impl SurfaceView {
             });
             if matches!(kind, crate::v4_control::Kind::Push) {
                 let label = pm_surface::kit::accessible_label(&self.publication.surface, node);
+                let label = pm_shell::strings::linux_copy(&pm_shell::strings::key_names(&label)).into_owned();
                 control.update(cx, |v, cx| v.retitle(&label, cx));
             }
             let options = match &segmented {
@@ -2196,9 +2276,11 @@ impl SurfaceView {
         }
         // A push button without a `label` is titled with its text.
         let label = if matches!(kind, crate::v4_control::Kind::Push) {
-            pm_surface::kit::accessible_label(&self.publication.surface, node)
+            let raw = pm_surface::kit::accessible_label(&self.publication.surface, node);
+            pm_shell::strings::linux_copy(&pm_shell::strings::key_names(&raw)).into_owned()
         } else {
-            node.props.get("label").and_then(Value::as_str).unwrap_or("").to_owned()
+            let raw = node.props.get("label").and_then(Value::as_str).unwrap_or("");
+            pm_shell::strings::linux_copy(&pm_shell::strings::key_names(raw)).into_owned()
         };
         let label = label.as_str();
         let placeholder = node
@@ -2242,6 +2324,18 @@ impl SurfaceView {
             &tokens,
         );
         let disabled = view.disabled;
+        let destructive = button_role == Some("destructive") || {
+            #[cfg(target_os = "linux")]
+            {
+                self.publication.panel == "settings"
+                    && matches!(kind, crate::v4_control::Kind::Push)
+                    && crate::settings_form::is_destructive_button(label)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                false
+            }
+        };
         let control = cx.new(|cx| {
             let mut control = crate::v4_control::NativeControl::new(
                 crate::v4_control::ControlSpec {
@@ -2252,7 +2346,7 @@ impl SurfaceView {
                     options,
                     disabled,
                     default: primary,
-                    destructive: button_role == Some("destructive"),
+                    destructive,
                     // Bar pop-ups are borderless titles; the rest keep the
                     // bezel. `quiet` is the borderless title in the
                     // secondary ink, for an option bar under a composer.
@@ -2283,9 +2377,10 @@ impl SurfaceView {
             control
         });
         let generation = self.publication.generation;
-        self.subscriptions.entry(id).or_default().push(cx.subscribe(
+        self.subscriptions.entry(id).or_default().push(cx.subscribe_in(
             &control,
-            move |v, _, value, cx| {
+            window,
+            move |v, _, value, window, cx| {
                 if v.publication.generation != generation || v.leases.get(&id) != Some(&lease) {
                     return;
                 }
@@ -2329,6 +2424,10 @@ impl SurfaceView {
                     } else {
                         v.change(id, value.clone(), cx);
                     }
+                } else if cfg!(target_os = "linux")
+                    && matches!(kind, crate::v4_control::Kind::Well)
+                {
+                    v.open_colour(id, window, cx);
                 } else {
                     v.change(id, value.clone(), cx);
                 }
@@ -2444,10 +2543,14 @@ impl SurfaceView {
             field.update(cx, |f, cx| {
                 f.set_tokens(tokens);
                 f.set_ink(ink);
+                #[cfg(target_os = "linux")]
+                f.set_disabled(view.disabled, cx);
                 // The field is reused after a retheme. Reset the bare
                 // flag too when the enclosing custom fill disappears.
                 f.set_bare(field_bare);
                 f.set_segment(view.segment);
+                #[cfg(target_os = "linux")]
+                f.set_padding(field_padding(&view.style.padding));
                 f.set_prefix(view.prefix.clone());
                 f.set_placeholder(&placeholder);
                 f.set_unit(unit);
@@ -2508,12 +2611,20 @@ impl SurfaceView {
             }
             ink = cs.text_color.or(ink);
         }
+        #[cfg(target_os = "linux")]
+        let settings_recessed = self.publication.panel == "settings";
         let field = cx.new(|cx| {
             let mut field = TextField::new(kind, label, &value, tokens, window, cx);
             // A composer's panel draws the surface it is written on; a
             // colour's hex stands in its row's well.
             field.set_bare(field_bare);
+            #[cfg(target_os = "linux")]
+            field.set_recessed(settings_recessed);
+            #[cfg(target_os = "linux")]
+            field.set_disabled(view.disabled, cx);
             field.set_segment(view.segment);
+            #[cfg(target_os = "linux")]
+            field.set_padding(field_padding(&view.style.padding));
             field.set_prefix(view.prefix.clone());
             field.set_inline_name(node.props.get("metadata").and_then(|m| m.get("inlineRename")) == Some(&Value::Bool(true)));
             if view.code {
@@ -3673,6 +3784,21 @@ impl SurfaceView {
         (time.left() + width <= right.min(transport.right()) && time.size.height > px(0.))
             .then_some(time)
     }
+    /// While the viewer bar's timecode slot is mounted with empty text during
+    /// playback on Linux, return its painted bounds for the live clock overlay.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn empty_viewer_time_bounds(&self) -> Option<Bounds<Pixels>> {
+        let &id = self.prepared.semantics.get("viewer.time")?;
+        let node = self.prepared.node(id)?;
+        if node.hidden || self.hidden.contains(&id) {
+            return None;
+        }
+        if !self.shown_text(id, 2).trim().is_empty() {
+            return None;
+        }
+        let bounds = self.anchor_bounds(id)?;
+        (bounds.size.width > px(0.)).then_some(bounds)
+    }
 
     /// Enabled menu buttons in this surface, in the same coordinates as its anchors.
     pub fn other_menu_triggers(&self, anchor: Id) -> Vec<pm_shell::layout::Rect> {
@@ -3785,6 +3911,11 @@ impl SurfaceView {
                     cx.defer(move |cx| {
                         let _ = handle.update(cx, |_, w, cx| focus.focus(w, cx));
                     });
+                } else {
+                    #[cfg(target_os = "linux")]
+                    if let Some(control) = v.controls.get(&id).cloned() {
+                        control.read(cx).focus();
+                    }
                 }
                 cx.notify();
             }
@@ -5119,6 +5250,49 @@ impl SurfaceView {
             cx,
         );
     }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn settings_tokens(&self) -> &pm_design::Tokens {
+        &self.table.tokens
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn settings_scroll(&self, id: Id) -> Option<&ScrollHandle> {
+        self.scrolls.get(&id)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn settings_reset_scroll(&mut self) {
+        for handle in self.scrolls.values() {
+            handle.set_offset(point(px(0.), px(0.)));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn settings_field_entity(&self, id: Id) -> Option<&Entity<TextField>> {
+        self.fields.get(&id)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn settings_focus(&self, id: Id) -> Option<FocusHandle> {
+        self.focus.get(&id).cloned()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn settings_click(&mut self, id: Id, cx: &mut Context<Self>) {
+        self.send(id, "click", EventDetail::default(), cx);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn settings_child(
+        &self,
+        id: Id,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        skip: Option<Id>,
+    ) -> AnyElement {
+        self.element(id, window, cx, skip)
+    }
+
     fn element(
         &self,
         id: Id,
@@ -5126,6 +5300,12 @@ impl SurfaceView {
         cx: &mut Context<Self>,
         skip: Option<Id>,
     ) -> AnyElement {
+        #[cfg(target_os = "linux")]
+        if self.publication.panel == "settings"
+            && let Some(rendered) = crate::settings_form::render_node(self, id, window, cx, skip)
+        {
+            return rendered;
+        }
         // The render recurses here once per level of the tree: this frame
         // holds only the children loop. What a node is before and after its
         // children is built in frames of their own (`element_open`,
@@ -5435,6 +5615,7 @@ impl SurfaceView {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         if self.appkit
+            || cfg!(target_os = "linux")
             || !matches!(node.component, Some(Component::Switch | Component::TextField))
         {
             return None;
@@ -5506,6 +5687,13 @@ impl SurfaceView {
         if node.hidden || self.hidden.contains(&id) {
             return Err(div().into_any_element());
         }
+        #[cfg(target_os = "linux")]
+        if self.prepared.panel.agent_surface
+            && node.semantic.as_deref() == Some("agent-welcome")
+            && self.prepared.semantics.contains_key("agent-connect")
+        {
+            return Err(div().into_any_element());
+        }
         if let Some(semantic) = node.semantic.as_deref()
             && self.prepared.semantics.get(semantic) == Some(&id)
             && let Some(mount) = self.chrome_mounts.get(semantic)
@@ -5531,15 +5719,17 @@ impl SurfaceView {
             let slot = if node.well && control.read(cx).is_popup() {
                 // A pop-up in a row: the real control, with no bezel, on the
                 // well every other value of the row stands in.
-                div()
+                let slot = div()
                     .flex_1()
                     .min_w(px(0.))
                     .h(px(t.metrics.field))
                     .rounded(px(t.metrics.inner_radius))
                     .when(!node.segment, |d| {
                         d.bg(crate::v4_compile::well(t)).shadow(pm_shell::kit::well_edge(t))
-                    })
-                    .overflow_hidden()
+                    });
+                #[cfg(target_os = "macos")]
+                let slot = slot.overflow_hidden();
+                slot
             } else if node.segment && node.component == Some(Component::Checkbox) {
                 // A check on a cell's line, before its name.
                 div()
@@ -5548,12 +5738,12 @@ impl SurfaceView {
                     .h(px(t.metrics.field))
                     .flex()
                     .items_center()
-            } else if control.read(cx).stretches() {
-                // A segmented control its panel lets grow fills its row.
-                div().w_full()
             } else if control.read(cx).is_search() {
                 // A search field takes the room its row has.
                 div().flex_1().min_w(px(0.))
+            } else if control.read(cx).stretches() {
+                // A segmented control its panel lets grow fills its row.
+                div().w_full()
             } else if shrinks {
                 div()
                     .flex_basis(px(width))
@@ -5581,6 +5771,7 @@ impl SurfaceView {
                 slot.style().size.width = node.style.size.width.clone();
                 slot.style().min_size.width = node.style.min_size.width.clone();
             }
+            #[cfg(target_os = "macos")]
             if let Some(focus) = self.focus.get(&id) {
                 // No focus ring on a control's slot (owner decision,
                 // 2026-11-14): a field keeps its own caret and selection.
@@ -5602,14 +5793,36 @@ impl SurfaceView {
                         }
                     });
             }
+            #[cfg(target_os = "linux")]
+            if node.component == Some(Component::ColourWell) {
+                let anchors = self.anchors.clone();
+                slot = slot.relative().child(
+                    canvas(
+                        move |bounds, _, _| {
+                            anchors.borrow_mut().insert(id, bounds);
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0(),
+                );
+            }
             // AppKit sets a bezel-less pop-up's title a little further in
             // than a field's value: bring it onto the wells' inset.
             let child = if node.well && control.read(cx).is_popup() {
-                div()
+                #[cfg(target_os = "macos")]
+                let well_child = div()
                     .w_full()
                     .ml(px(-t.space.hair))
                     .child(control.clone())
-                    .into_any_element()
+                    .into_any_element();
+                #[cfg(not(target_os = "macos"))]
+                let well_child = div()
+                    .w_full()
+                    .h_full()
+                    .child(control.clone())
+                    .into_any_element();
+                well_child
             } else if overhang > 0. {
                 div()
                     .relative()
@@ -5786,6 +5999,10 @@ impl SurfaceView {
                 pad_x
             };
             element = element.min_w(width + extra);
+            #[cfg(target_os = "linux")]
+            if node.semantic.as_deref() == Some("viewer.time") {
+                element = element.min_h(text.line_height_in_pixels(window.rem_size()));
+            }
         }
         if let Some((labels, room)) = &node.fits_labels {
             let mut text = window.text_style();
@@ -6034,6 +6251,58 @@ impl SurfaceView {
             if node.scroll_x {
                 // The wheel still scrolls what it stands in.
                 element = element.overflow_x_scroll().restrict_scroll_to_axis();
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if self.prepared.panel.agent_surface {
+            let parent_semantic = node
+                .parent
+                .and_then(|pid| self.prepared.node(pid))
+                .and_then(|p| p.semantic.as_deref());
+            let composer_focused = node.semantic.as_deref() == Some("agent-composer")
+                && self
+                    .prepared
+                    .semantics
+                    .get("agent-composer-text")
+                    .and_then(|id| self.fields.get(id))
+                    .is_some_and(|field| field.read(cx).is_focused_in(window, cx));
+            let send_ready = parent_semantic == Some("agent-send")
+                && node
+                    .parent
+                    .and_then(|pid| self.prepared.node(pid))
+                    .is_some_and(|p| !p.disabled);
+            let connect_with_composer = self.prepared.semantics.contains_key("agent-connect")
+                && self.prepared.semantics.contains_key("agent-composer");
+            element = crate::compile_agent_view::decorate_agent_node(
+                element,
+                &self.table.tokens,
+                node.semantic.as_deref(),
+                parent_semantic,
+                node.symbol.as_deref(),
+                crate::compile_agent_view::AgentNodeState {
+                    composer_focused,
+                    send_ready,
+                    connect_with_composer,
+                },
+            );
+            if node.semantic.as_deref() == Some("agent-connect") {
+                let measured = self.agent_connect_height.clone();
+                element = element.child(
+                    canvas(
+                        move |bounds, window, cx| {
+                            let height = f32::from(bounds.size.height);
+                            if (measured.replace(height) - height).abs() > 0.5 {
+                                let window = window.window_handle();
+                                cx.defer(move |cx| {
+                                    let _ = cx.update_window(window, |_, window, _| window.refresh());
+                                });
+                            }
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0(),
+                );
             }
         }
         if self.prepared.panel.agent_surface && node.semantic.as_deref() == Some("agent-composer") {
@@ -7718,10 +7987,19 @@ impl SurfaceView {
             // inside its edge, so white reads on a light well and black on a
             // dark one.
             Kit::Swatch { color, keyline } => {
-                let side = px(t.metrics.field - 2. * t.space.xs);
+                #[cfg(target_os = "linux")]
+                let (side, swatch_radius) = (
+                    px(t.metrics.field - 2. * t.space.hair),
+                    px(t.radius.nested(t.metrics.inner_radius, t.space.hair)),
+                );
+                #[cfg(not(target_os = "linux"))]
+                let (side, swatch_radius) = (
+                    px(t.metrics.field - 2. * t.space.xs),
+                    px((t.metrics.inner_radius - t.space.xs).max(t.space.hair)),
+                );
                 let mut chip = div()
                     .size(side)
-                    .rounded(px((t.metrics.inner_radius - t.space.xs).max(t.space.hair)))
+                    .rounded(swatch_radius)
                     .shadow(vec![BoxShadow {
                         color: pm_shell::kit::ink(*keyline, 1.).into(),
                         offset: point(px(0.), px(0.)),
@@ -7891,7 +8169,8 @@ impl SurfaceView {
         if let Some(symbol) = &node.symbol {
             // The glyph takes the colour the panel declared (an active toggle's
             // accent, a keyframe state); disabled is always `muted`.
-            let ink = if node.disabled {
+            #[allow(unused_mut)]
+            let mut ink = if node.disabled {
                 t.colors.muted
             } else {
                 let own = node.style.text.color.map_or(t.colors.secondary, ink_of);
@@ -7899,6 +8178,20 @@ impl SurfaceView {
                 let lit = self.pill_ink.borrow().get(&node.id).copied().unwrap_or(0.);
                 pm_design::color::mix(own, t.colors.text, lit)
             };
+            #[cfg(target_os = "linux")]
+            if self.prepared.panel.agent_surface {
+                let parent_node = node.parent.and_then(|pid| self.prepared.node(pid));
+                let parent_semantic = parent_node.and_then(|p| p.semantic.as_deref());
+                let send_ready = parent_node.is_some_and(|p| !p.disabled);
+                if let Some(override_ink) = crate::compile_agent_view::agent_symbol_ink(
+                    t,
+                    symbol,
+                    parent_semantic,
+                    send_ready,
+                ) {
+                    ink = override_ink;
+                }
+            }
             // A chevron whose menu is open turns to point up, on a spring
             // a second press interrupts.
             let degrees = node.turn.or(node.disclose).map_or(0., |up| {
@@ -8360,6 +8653,8 @@ impl Render for SurfaceView {
         self.motion.frame(window);
         self.plan_cull(window, cx);
         let viewport = window.viewport_size();
+        #[cfg(target_os = "linux")]
+        self.last_window_height.set(f32::from(viewport.height));
         let t = &self.table.tokens;
         let root = div().relative().w_full();
         let root = if self.grows {
@@ -8582,9 +8877,10 @@ impl Render for Tooltip {
         let t = &self.tokens;
         // Line 1 names the thing (with its shortcut); an optional line 2,
         // after a newline, says what it does (HIG help tags), in secondary.
-        let (name, help) = match self.title.split_once('\n') {
+        let display_title = pm_shell::strings::linux_copy(&pm_shell::strings::key_names(&self.title)).into_owned();
+        let (name, help) = match display_title.split_once('\n') {
             Some((name, help)) => (SharedString::from(name.to_owned()), Some(help.to_owned())),
-            None => (self.title.clone(), None),
+            None => (SharedString::from(display_title), None),
         };
         let help_color = self
             .resolved
@@ -8830,6 +9126,29 @@ fn interface_field_bare(
     bare: bool, composer: bool, style: Option<&pm_design::ResolvedControlStyle>,
 ) -> bool {
     bare || composer || style.is_some_and(|cs| cs.has_override && cs.fill.is_some())
+}
+
+#[cfg(target_os = "linux")]
+fn field_padding(padding: &EdgesRefinement<DefiniteLength>) -> Option<Edges<Pixels>> {
+    let px_of = |l: Option<DefiniteLength>| match l {
+        Some(DefiniteLength::Absolute(AbsoluteLength::Pixels(p))) => Some(p),
+        _ => None,
+    };
+    let (top, right, bottom, left) = (
+        px_of(padding.top),
+        px_of(padding.right),
+        px_of(padding.bottom),
+        px_of(padding.left),
+    );
+    if top.is_none() && right.is_none() && bottom.is_none() && left.is_none() {
+        return None;
+    }
+    Some(Edges {
+        top: top.unwrap_or(px(0.)),
+        right: right.unwrap_or(px(0.)),
+        bottom: bottom.unwrap_or(px(0.)),
+        left: left.unwrap_or(px(0.)),
+    })
 }
 
 #[cfg(test)]
@@ -9498,7 +9817,28 @@ impl SurfaceView {
         if self.prepared.semantics.contains_key("agent-composer") {
             // Docked, the thread's row stands under the dock's tab row.
             let row = if self.has_header() { 0. } else { tokens.metrics.control };
-            minimum.max(self.agent_composer_height.get() + tokens.metrics.header + row + tokens.metrics.text_padding)
+            let mut needed = self.agent_composer_height.get()
+                + tokens.metrics.header
+                + row
+                + tokens.metrics.text_padding;
+            #[cfg(target_os = "linux")]
+            {
+                needed += tokens.space.md;
+                if self.prepared.semantics.contains_key("agent-connect") {
+                    let connect = self.agent_connect_height.get();
+                    if connect > 0. {
+                        let full = connect + tokens.metrics.gap + tokens.metrics.inset;
+                        let win_h = self.last_window_height.get();
+                        let extra = if win_h > 0. {
+                            (win_h - 760.).clamp(56.0_f32.min(full), full)
+                        } else {
+                            full
+                        };
+                        needed += extra;
+                    }
+                }
+            }
+            minimum.max(needed)
         } else {
             minimum
         }

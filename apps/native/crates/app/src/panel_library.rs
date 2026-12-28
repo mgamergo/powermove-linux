@@ -1611,6 +1611,42 @@ pub mod linux_library {
         (id == "panel-library").then(|| render(v, bounds, window, cx))
     }
 
+    fn panel_icon(id: &str) -> &'static str {
+        match id {
+            "viewer" => "film",
+            "inspector" => "slider.horizontal.3",
+            "timeline" => "list.bullet",
+            "project" | "assets" => "folder",
+            "effects" | "fxbrowser" => "wand.and.stars",
+            "effect-controls" | "layer-effects" => "diamond",
+            "agent" => "sparkles",
+            "notes" => "doc.text",
+            "perf" => "speed",
+            "shader" => "chevron.left.forwardslash.chevron.right",
+            "takes" => "square.stack.3d.up",
+            "workspaces" | "panel-library" => "square.grid.2x2",
+            "captions" => "captions.bubble",
+            "transcript" => "textformat",
+            "mixer" => "speaker.wave.2",
+            "easing" => "point.topleft.down.to.point.bottomright.curvepath",
+            "color" | "gradient" => "circle.lefthalf.filled",
+            "scopes" => "waveform",
+            _ => "square.stack",
+        }
+    }
+
+    fn page_icon(page: Page) -> &'static str {
+        match page {
+            Page::Panels(None) => "square.grid.2x2",
+            Page::Panels(Some(Origin::BuiltIn)) => "square.stack",
+            Page::Panels(Some(Origin::Yours)) => "sparkles",
+            Page::Panels(Some(Origin::Store)) => "basket.fill",
+            Page::Workspaces(None) => "square.stack.3d.up",
+            Page::Workspaces(Some(true)) => "rectangle.stack",
+            Page::Workspaces(Some(false)) => "star",
+        }
+    }
+
     fn button(
         t: &pm_design::Tokens,
         id: impl Into<SharedString>,
@@ -1619,21 +1655,30 @@ pub mod linux_library {
     ) -> Stateful<Div> {
         let (c, m, ty) = (&t.colors, &t.metrics, &t.typography);
         let label: SharedString = label.into();
+        let hover = c.hover;
         div()
             .id(id.into())
             .role(Role::Button)
             .aria_label(label.clone())
+            .aria_disabled(disabled)
             .flex_none()
             .h(px(m.control))
-            .px(px(m.gap * 1.5))
+            .px(px(t.space.lg))
             .flex()
             .items_center()
+            .justify_center()
+            .whitespace_nowrap()
             .rounded(px(m.control_radius))
-            .bg(rgb(c.field))
+            .bg(rgb(if disabled { c.fill } else { c.raised }))
             .border_1()
-            .border_color(rgb(c.hairline))
-            .text_size(px(ty.body))
+            .border_color(rgb(if disabled { c.hairline } else { c.separator }))
+            .text_size(px(ty.label))
+            .font_weight(FontWeight(ty.medium_weight))
             .text_color(rgb(if disabled { c.muted } else { c.text }))
+            .when(!disabled, |d| {
+                d.cursor_pointer().hover_style(move |s| s.bg(rgb(hover)))
+            })
+            .when(disabled, |d| d.opacity(0.6))
             .child(label)
     }
 
@@ -1673,8 +1718,8 @@ pub mod linux_library {
                     tokens,
                     cx,
                 );
-                f.set_placeholder("Search");
-                f.set_fill(true);
+                f.set_placeholder("Search panels and workspaces");
+                f.set_fill(false);
                 f
             });
             cx.subscribe(&field, |v, _, event: &TextEvent, cx| {
@@ -1690,83 +1735,62 @@ pub mod linux_library {
         let page = v.panel_library.page.unwrap_or(Page::Panels(None));
         let query = v.panel_library.query.clone();
         let search = v.panel_library.search.clone();
+        let wide = bounds.w >= 560.;
+        let hover = c.hover;
 
-        // Page chips: the shelves with anything on them, All first.
-        let mut chips = div()
-            .flex_none()
-            .flex()
-            .flex_wrap()
-            .gap(px(t.space.xs))
-            .px(px(t.space.sm));
-        for option in Page::ALL {
-            let count = match option {
-                Page::Panels(o) => shown_panels(&panels, o, "").len(),
-                Page::Workspaces(b) => shown_workspaces(&workspaces, b, "").len(),
-            };
-            if count == 0
-                && matches!(
-                    option,
-                    Page::Panels(Some(Origin::Yours | Origin::Store)) | Page::Workspaces(Some(false))
-                )
-            {
-                continue;
-            }
-            let active = option == page;
-            let label = match option {
-                Page::Panels(None) => "Panels".to_owned(),
-                Page::Workspaces(None) => "Workspaces".to_owned(),
-                other => other.title().to_owned(),
-            };
-            chips = chips.child(
-                div()
-                    .id(SharedString::from(format!("library-page-{option:?}")))
-                    .role(Role::Button)
-                    .aria_label(label.clone())
-                    .flex_none()
-                    .h(px(m.control))
-                    .px(px(m.gap))
-                    .flex()
-                    .items_center()
-                    .rounded(px(m.control_radius))
-                    .bg(rgb(if active { c.field } else { c.panel }))
-                    .border_1()
-                    .border_color(rgb(if active { c.text } else { c.hairline }))
-                    .text_size(px(ty.label))
-                    .text_color(rgb(if active { c.text } else { c.secondary }))
-                    .child(label)
-                    .on_click(cx.listener(move |v, _, _, cx| {
-                        v.panel_library.page = Some(option);
-                        v.panel_library.query.clear();
-                        if let Some(field) = &v.panel_library.search {
-                            field.update(cx, |f, cx| f.set_value("", cx));
-                        }
-                        cx.notify();
-                    })),
-            );
-        }
+        let search_well = search.map(|field| {
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(t.space.sm))
+                .h(px(m.control))
+                .px(px(t.space.md))
+                .rounded(px(m.control_radius))
+                .bg(rgb(c.field))
+                .border_1()
+                .border_color(rgb(c.hairline))
+                .child(pm_shell::symbol::symbol(
+                    "magnifyingglass",
+                    m.symbol_inline,
+                    pm_shell::symbol::Weight::Medium,
+                    c.muted,
+                    window,
+                ))
+                .child(div().flex_1().min_w(px(0.)).h_full().child(field))
+        });
 
-        // Cards.
-        let width = (bounds.w - 2. * t.space.sm).max(120.);
-        let gap = t.space.sm;
-        let (columns, card_w) = grid(width, 200., gap);
+        let page_count = |option: Page| match option {
+            Page::Panels(o) => shown_panels(&panels, o, "").len(),
+            Page::Workspaces(b) => shown_workspaces(&workspaces, b, "").len(),
+        };
+
+        let content_width = if wide {
+            (bounds.w - t.settings.sidebar - 2. * t.space.xl).max(200.)
+        } else {
+            (bounds.w - 2. * t.space.lg).max(160.)
+        };
+        let gap = t.space.lg;
+        let (columns, card_w) = grid(content_width, 220., gap);
         let mut cells: Vec<AnyElement> = vec![];
-        let empty;
+        let count_shown: usize;
         match page {
             Page::Panels(origin) => {
                 let shown = shown_panels(&panels, origin, &query);
-                empty = shown.is_empty();
+                count_shown = shown.len();
                 for card in &shown {
                     cells.push(panel_card(v, card, &t, card_w, window, cx));
                 }
             }
             Page::Workspaces(builtin) => {
                 let shown = shown_workspaces(&workspaces, builtin, &query);
-                empty = shown.is_empty();
+                count_shown = shown.len();
                 for card in &shown {
                     cells.push(workspace_card(card, &t, card_w, cx));
                 }
             }
         }
+        let empty = count_shown == 0;
         let mut grid_el = div()
             .id("library-shelf")
             .flex_none()
@@ -1781,7 +1805,13 @@ pub mod linux_library {
         }
 
         let body = if empty {
-            let detail = if query.trim().is_empty() {
+            let has_query = !query.trim().is_empty();
+            let title = if has_query {
+                "No Results"
+            } else {
+                "Nothing Here Yet"
+            };
+            let detail = if !has_query {
                 match page {
                     Page::Panels(Some(Origin::Store)) => {
                         "Extensions from the Store add their panels here.".to_owned()
@@ -1792,26 +1822,309 @@ pub mod linux_library {
                     Page::Workspaces(Some(false)) => {
                         "Save the current layout to keep it here.".to_owned()
                     }
-                    _ => String::new(),
+                    _ => "No panels or workspaces are available in this view.".to_owned(),
                 }
             } else {
                 format!("Nothing matches “{}”.", query.trim())
             };
-            pm_shell::view::empty_state(&t, "No Results", &detail)
+            let icon = if has_query {
+                "magnifyingglass"
+            } else {
+                page_icon(page)
+            };
+            div()
                 .flex_1()
+                .min_h(px(0.))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(t.space.sm))
+                .p(px(t.space.xxl))
+                .child(pm_shell::symbol::symbol(
+                    icon,
+                    m.symbol_action,
+                    pm_shell::symbol::Weight::Regular,
+                    c.muted,
+                    window,
+                ))
+                .child(
+                    div()
+                        .text_size(px(ty.title))
+                        .font_weight(FontWeight(ty.medium_weight))
+                        .text_color(rgb(c.text))
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .max_w(px(280.))
+                        .text_center()
+                        .text_size(px(ty.minimum))
+                        .text_color(rgb(c.muted))
+                        .child(detail),
+                )
+                .when(has_query, |d| {
+                    d.child(
+                        button(&t, "library-clear-search", "Clear Search", false)
+                            .mt(px(t.space.sm))
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.panel_library.query.clear();
+                                if let Some(field) = &v.panel_library.search {
+                                    field.update(cx, |f, cx| f.set_value("", cx));
+                                }
+                                cx.notify();
+                            })),
+                    )
+                })
                 .into_any_element()
         } else {
+            let pad_x = if wide { t.space.xl } else { t.space.lg };
             div()
                 .id("library-body")
                 .min_h(px(0.))
                 .flex_1()
                 .overflow_y_scroll()
                 .track_scroll(&v.panel_library.scroll)
-                .px(px(t.space.sm))
-                .py(px(t.space.sm))
+                .px(px(pad_x))
+                .pb(px(t.space.xl))
                 .child(grid_el)
                 .into_any_element()
         };
+
+        let announcement = div()
+            .id("library-announcement")
+            .absolute()
+            .size_0()
+            .overflow_hidden()
+            .role(Role::Status)
+            .aria_live(gpui::accesskit::Live::Polite)
+            .aria_label(v.panel_library.announcement.clone());
+
+        if wide {
+            let nav_row = |option: Page, cx: &mut Context<Controller>| {
+                let active = option == page;
+                let count = page_count(option);
+                let label = option.title();
+                div()
+                    .id(SharedString::from(format!("library-page-{option:?}")))
+                    .role(Role::Button)
+                    .aria_label(label)
+                    .aria_selected(active)
+                    .flex_none()
+                    .h(px(t.settings.sidebar_row))
+                    .px(px(t.space.md))
+                    .flex()
+                    .items_center()
+                    .gap(px(t.space.md))
+                    .rounded(px(t.radius.sm))
+                    .cursor_pointer()
+                    .when(active, |d| d.bg(rgb(c.selected_fill)))
+                    .when(!active, |d| d.hover_style(move |s| s.bg(rgb(hover))))
+                    .child(pm_shell::symbol::symbol(
+                        page_icon(option),
+                        m.symbol_panel,
+                        pm_shell::symbol::Weight::Regular,
+                        if active { c.text } else { c.secondary },
+                        window,
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_size(px(ty.body))
+                            .font_weight(FontWeight(if active {
+                                ty.medium_weight
+                            } else {
+                                ty.regular_weight
+                            }))
+                            .text_color(rgb(if active { c.text } else { c.secondary }))
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(ty.minimum))
+                            .text_color(rgb(c.muted))
+                            .font_features(pm_shell::kit::tabular())
+                            .child(count.to_string()),
+                    )
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        v.panel_library.page = Some(option);
+                        v.panel_library.query.clear();
+                        if let Some(field) = &v.panel_library.search {
+                            field.update(cx, |f, cx| f.set_value("", cx));
+                        }
+                        cx.notify();
+                    }))
+            };
+
+            let section_heading = |label: &'static str| {
+                div()
+                    .flex_none()
+                    .px(px(t.space.md))
+                    .pt(px(t.space.sm))
+                    .pb(px(t.space.hair))
+                    .text_size(px(ty.minimum))
+                    .font_weight(FontWeight(ty.medium_weight))
+                    .text_color(rgb(c.muted))
+                    .child(label)
+            };
+
+            let mut sidebar = div()
+                .flex_none()
+                .w(px(t.settings.sidebar))
+                .h_full()
+                .flex()
+                .flex_col()
+                .gap(px(t.space.sm))
+                .p(px(t.space.lg))
+                .bg(rgb(c.window))
+                .border_r_1()
+                .border_color(rgb(c.separator))
+                .children(search_well)
+                .child(section_heading("Panels"));
+
+            for option in [
+                Page::Panels(None),
+                Page::Panels(Some(Origin::BuiltIn)),
+                Page::Panels(Some(Origin::Yours)),
+                Page::Panels(Some(Origin::Store)),
+            ] {
+                if page_count(option) == 0
+                    && matches!(option, Page::Panels(Some(Origin::Yours | Origin::Store)))
+                {
+                    continue;
+                }
+                sidebar = sidebar.child(nav_row(option, cx));
+            }
+
+            sidebar = sidebar.child(section_heading("Workspaces"));
+            for option in [
+                Page::Workspaces(None),
+                Page::Workspaces(Some(true)),
+                Page::Workspaces(Some(false)),
+            ] {
+                if page_count(option) == 0 && matches!(option, Page::Workspaces(Some(false))) {
+                    continue;
+                }
+                sidebar = sidebar.child(nav_row(option, cx));
+            }
+
+            let unit = if count_shown == 1 { "item" } else { "items" };
+            let header = div()
+                .flex_none()
+                .flex()
+                .items_baseline()
+                .justify_between()
+                .gap(px(t.space.md))
+                .px(px(t.space.xl))
+                .pt(px(t.space.lg))
+                .pb(px(t.space.md))
+                .child(
+                    div()
+                        .text_size(px(ty.heading))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(c.text))
+                        .child(page.title()),
+                )
+                .child(
+                    div()
+                        .text_size(px(ty.minimum))
+                        .text_color(rgb(c.muted))
+                        .font_features(pm_shell::kit::tabular())
+                        .child(format!("{count_shown} {unit}")),
+                );
+
+            return div()
+                .id("panel-library")
+                .w_full()
+                .h(px(height))
+                .flex()
+                .flex_row()
+                .text_color(rgb(c.text))
+                .text_size(px(ty.body))
+                .font_family(pm_design::TEXT_FONT)
+                .child(sidebar)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .h_full()
+                        .flex()
+                        .flex_col()
+                        .bg(rgb(c.panel))
+                        .child(header)
+                        .child(body),
+                )
+                .child(announcement)
+                .into_any_element();
+        }
+
+        // Compact docked layout: 12px inset, clear neutral filter pills with distinct names.
+        let mut chips = div()
+            .flex_none()
+            .flex()
+            .flex_wrap()
+            .gap(px(t.space.xs))
+            .px(px(t.space.lg));
+        for option in Page::ALL {
+            let count = page_count(option);
+            if matches!(
+                option,
+                Page::Panels(Some(Origin::BuiltIn)) | Page::Workspaces(Some(true))
+            ) {
+                continue;
+            }
+            if count == 0
+                && matches!(
+                    option,
+                    Page::Panels(Some(Origin::Yours | Origin::Store)) | Page::Workspaces(Some(false))
+                )
+            {
+                continue;
+            }
+            let active = option == page;
+            let label = match option {
+                Page::Panels(None) => "Panels",
+                Page::Workspaces(None) => "Workspaces",
+                other => other.title(),
+            };
+            chips = chips.child(
+                div()
+                    .id(SharedString::from(format!("library-page-{option:?}")))
+                    .role(Role::Button)
+                    .aria_label(label)
+                    .aria_selected(active)
+                    .flex_none()
+                    .h(px(m.field))
+                    .px(px(t.space.md))
+                    .flex()
+                    .items_center()
+                    .rounded(px(m.inner_radius))
+                    .cursor_pointer()
+                    .bg(rgb(if active { c.selected_fill } else { c.fill }))
+                    .border_1()
+                    .border_color(rgb(if active { c.separator } else { c.hairline }))
+                    .when(!active, |d| d.hover_style(move |s| s.bg(rgb(hover))))
+                    .text_size(px(ty.label))
+                    .font_weight(FontWeight(if active {
+                        ty.medium_weight
+                    } else {
+                        ty.regular_weight
+                    }))
+                    .text_color(rgb(if active { c.text } else { c.secondary }))
+                    .child(label)
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        v.panel_library.page = Some(option);
+                        v.panel_library.query.clear();
+                        if let Some(field) = &v.panel_library.search {
+                            field.update(cx, |f, cx| f.set_value("", cx));
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
 
         div()
             .id("panel-library")
@@ -1819,26 +2132,15 @@ pub mod linux_library {
             .h(px(height))
             .flex()
             .flex_col()
-            .gap(px(t.space.sm))
-            .pt(px(t.space.sm))
+            .gap(px(t.space.md))
+            .pt(px(t.space.lg))
             .text_color(rgb(c.text))
             .text_size(px(ty.body))
             .font_family(pm_design::TEXT_FONT)
-            .children(search.map(|field| {
-                div().flex_none().px(px(t.space.sm)).child(field)
-            }))
+            .children(search_well.map(|w| div().flex_none().px(px(t.space.lg)).child(w)))
             .child(chips)
             .child(body)
-            .child(
-                div()
-                    .id("library-announcement")
-                    .absolute()
-                    .size_0()
-                    .overflow_hidden()
-                    .role(Role::Status)
-                    .aria_live(gpui::accesskit::Live::Polite)
-                    .aria_label(v.panel_library.announcement.clone()),
-            )
+            .child(announcement)
             .into_any_element()
     }
 
@@ -1867,7 +2169,7 @@ pub mod linux_library {
             Origin::Yours => "Made by You",
             Origin::Store => "From the Store",
         };
-        let inset = t.space.sm;
+        let inset = t.space.md;
         let cover_w = (width - 2. * inset).max(32.);
         let cover_h = (cover_w * super::COVER_ASPECT).round();
         let preview = v.panel_library.previews.get(&card.id).cloned();
@@ -1882,10 +2184,10 @@ pub mod linux_library {
                 .items_center()
                 .justify_center()
                 .child(pm_shell::symbol::symbol(
-                    pm_shell::symbol::panel_symbol(&card.id),
-                    m.symbol_panel * 1.5,
+                    panel_icon(&card.id),
+                    m.symbol_action,
                     pm_shell::symbol::Weight::Regular,
-                    c.faint,
+                    c.muted,
                     window,
                 ))
                 .into_any_element(),
@@ -1913,45 +2215,49 @@ pub mod linux_library {
                     .flex()
                     .flex_col()
                     .gap(px(inset))
-                    .rounded(px(t.settings.group_radius))
-                    .bg(pm_shell::kit::ink(c.text, pm_design::Ink::new().well))
+                    .rounded(px(t.radius.lg))
+                    .bg(rgb(c.fill))
                     .border_1()
-                    .border_color(pm_shell::kit::ink(c.text, pm_design::Ink::new().edge * 0.5))
-                    .opacity(if card.unavailable.is_some() { 0.62 } else { 1. })
+                    .border_color(rgb(c.hairline))
+                    .opacity(if card.unavailable.is_some() { 0.65 } else { 1. })
                     .child(
                         div()
                             .w(px(cover_w))
                             .h(px(cover_h))
-                            .rounded(px(t.radius.nested(t.settings.group_radius, inset)))
+                            .rounded(px(t.radius.nested(t.radius.lg, inset)))
                             .overflow_hidden()
-                            .bg(pm_shell::kit::ink(c.text, pm_design::Ink::new().well))
+                            .bg(rgb(c.panel_secondary))
+                            .border_1()
+                            .border_color(rgb(c.hairline))
                             .child(cover),
                     )
                     .child(
                         div()
                             .px(px(t.space.xs))
-                            .pb(px(t.space.xs))
+                            .pb(px(t.space.hair))
                             .flex()
                             .items_center()
-                            .gap(px(t.space.sm))
+                            .gap(px(t.space.md))
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w(px(0.))
                                     .flex()
                                     .flex_col()
+                                    .gap(px(t.space.hair))
                                     .child(
                                         div()
                                             .truncate()
-                                            .text_size(px(ty.body))
+                                            .text_size(px(ty.reading))
+                                            .font_weight(FontWeight(ty.medium_weight))
                                             .text_color(rgb(c.text))
                                             .child(card.title.clone()),
                                     )
                                     .child(
                                         div()
                                             .truncate()
-                                            .text_size(px(ty.label))
-                                            .text_color(rgb(c.secondary))
+                                            .text_size(px(ty.minimum))
+                                            .text_color(rgb(c.muted))
                                             .child(card.unavailable.clone().unwrap_or_else(|| source.to_owned())),
                                     ),
                             )
@@ -1961,7 +2267,7 @@ pub mod linux_library {
             .children(error.map(|error| {
                 div()
                     .w(px(width))
-                    .text_size(px(ty.label))
+                    .text_size(px(ty.minimum))
                     .text_color(rgb(c.danger))
                     .child(error)
             }))
@@ -1976,18 +2282,21 @@ pub mod linux_library {
     ) -> AnyElement {
         let (c, ty) = (&t.colors, &t.typography);
         let command = format!("workspace:{}", card.id);
+        let active = card.active;
         let action = button(
             t,
             format!("library-action-{command}"),
-            if card.active { "Active" } else { "Activate" },
-            card.active,
+            if active { "Active" } else { "Activate" },
+            active,
         )
         .on_click(cx.listener(move |v, _, _, cx| {
-            v.library_send(command.clone(), cx);
+            if !active {
+                v.library_send(command.clone(), cx);
+            }
         }));
         let source = if card.builtin { "Built In" } else { "Saved by You" };
         let detail = format!("{source} · {} panels", card.panels);
-        let inset = t.space.sm;
+        let inset = t.space.lg;
         div()
             .id(SharedString::from(format!("library-card-{}", card.id)))
             .role(Role::Group)
@@ -1997,36 +2306,36 @@ pub mod linux_library {
             .p(px(inset))
             .flex()
             .flex_col()
-            .gap(px(inset))
-            .rounded(px(t.settings.group_radius))
-            .bg(pm_shell::kit::ink(c.text, pm_design::Ink::new().well))
+            .gap(px(t.space.md))
+            .rounded(px(t.radius.lg))
+            .bg(rgb(c.fill))
             .border_1()
-            .border_color(pm_shell::kit::ink(c.text, pm_design::Ink::new().edge * 0.5))
+            .border_color(rgb(if card.active { c.separator } else { c.hairline }))
             .child(
                 div()
-                    .px(px(t.space.xs))
-                    .pb(px(t.space.xs))
                     .flex()
                     .items_center()
-                    .gap(px(t.space.sm))
+                    .gap(px(t.space.md))
                     .child(
                         div()
                             .flex_1()
                             .min_w(px(0.))
                             .flex()
                             .flex_col()
+                            .gap(px(t.space.hair))
                             .child(
                                 div()
                                     .truncate()
-                                    .text_size(px(ty.body))
+                                    .text_size(px(ty.reading))
+                                    .font_weight(FontWeight(ty.medium_weight))
                                     .text_color(rgb(c.text))
                                     .child(card.name.clone()),
                             )
                             .child(
                                 div()
                                     .truncate()
-                                    .text_size(px(ty.label))
-                                    .text_color(rgb(c.secondary))
+                                    .text_size(px(ty.minimum))
+                                    .text_color(rgb(c.muted))
                                     .child(detail),
                             ),
                     )

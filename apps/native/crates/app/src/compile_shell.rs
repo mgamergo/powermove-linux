@@ -1822,18 +1822,11 @@ mod tests {
         let before = cx.update(|cx| cx.windows().len());
         assert!(send_integration(&fixture, cx, "providerKey.openai", vec![]));
         cx.run_until_parked();
-        let (after, prompt_windows) = cx.update(|cx| {
-            let windows = cx.windows();
-            (
-                windows.len(),
-                windows
-                    .iter()
-                    .filter(|window| window.root_entity_type_name().contains("KeyPrompt"))
-                    .count(),
-            )
+        cx.update(|cx| {
+            assert_eq!(cx.windows().len(), before);
+            assert!(fixture.entity.read(cx).key_prompt.is_some());
+            assert!(fixture.integration.modal_active(cx));
         });
-        assert_eq!(after, before + 1);
-        assert_eq!(prompt_windows, 1);
     }
 
     #[gpui::test]

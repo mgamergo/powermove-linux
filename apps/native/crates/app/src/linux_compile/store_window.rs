@@ -12,7 +12,7 @@ use pm_services::{
         Catalog, CatalogQuery, CatalogState, KINDS, Listing, SearchWork, kind_label,
     },
 };
-use pm_shell::text::{TextEvent, TextField, TextKind};
+use pm_shell::text_input::{TextEvent, TextInputKind, TextInputView};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -131,12 +131,13 @@ pub(crate) struct StoreWindow {
     pub focus: FocusHandle,
     pub embedded: bool,
     pub slot_owner: Option<WeakEntity<crate::session::Controller>>,
-    search: Option<Entity<TextField>>,
+    search: Option<Entity<TextInputView>>,
     browse: CatalogState,
     shelves: Vec<Shelf>,
     catalog: Catalog,
     query: String,
     kind: Option<&'static str>,
+    selected: Option<Listing>,
     notice: Option<&'static str>,
     scroll: ScrollHandle,
     stop: Arc<AtomicBool>,
@@ -145,6 +146,19 @@ pub(crate) struct StoreWindow {
 impl Drop for StoreWindow {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+    }
+}
+
+fn kind_icon(kind: &str) -> &'static str {
+    match kind {
+        "effects" => "wand.and.stars",
+        "transitions" => "arrow.right.and.line.vertical.and.arrow.left",
+        "panels" => "square.grid.2x2",
+        "themes" => "circle.lefthalf.filled",
+        "commands" => "chevron.left.forwardslash.chevron.right",
+        "layers" => "square.stack.3d.up",
+        "tools" => "pencil",
+        _ => "basket.fill",
     }
 }
 
@@ -162,23 +176,24 @@ impl StoreWindow {
             catalog: Catalog::default(),
             query: String::new(),
             kind: None,
+            selected: None,
             notice: None,
             scroll: ScrollHandle::new(),
             stop: Arc::new(AtomicBool::new(false)),
         }
     }
 
-    pub fn attach_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn attach_search(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let input = cx.new(|cx| {
-            let mut field = TextField::new(
-                TextKind::Primary,
+            let mut field = TextInputView::with_kind(
+                TextInputKind::DenseText,
                 "Search extensions",
-                "",
+                String::new(),
                 self.tokens.clone(),
-                window,
                 cx,
             );
             field.set_placeholder("Search extensions");
+            field.set_fill(false);
             field
         });
         cx.subscribe(&input, |store, _, event: &TextEvent, cx| match event {
@@ -195,7 +210,7 @@ impl StoreWindow {
         if self.tokens != tokens {
             if let Some(input) = &self.search {
                 input.update(cx, |field, cx| {
-                    field.set_tokens(tokens.clone());
+                    field.tokens = tokens.clone();
                     cx.notify();
                 });
             }
@@ -271,6 +286,7 @@ impl StoreWindow {
     }
 
     fn reset(&mut self, cx: &mut Context<Self>) {
+        self.selected = None;
         if let Some(input) = &self.search {
             input.update(cx, |field, cx| field.set_value("", cx));
         }
@@ -291,6 +307,7 @@ impl StoreWindow {
         }
         self.cancel();
         self.notice = None;
+        self.selected = None;
         self.query = text.into();
         self.kind = kind;
         self.scroll.set_offset(Point::default());
@@ -316,40 +333,74 @@ impl StoreWindow {
 
     fn retry(&mut self, cx: &mut Context<Self>) {
         if !self.is_browsing()
+            && self.catalog.state != CatalogState::Loading
             && let Some(work) = self.catalog.more()
         {
             self.search_page(work, cx);
-        } else {
+        } else if self.catalog.state != CatalogState::Loading {
             self.submit(self.query.clone(), self.kind, cx);
         }
     }
 
-    fn button(&self, id: &'static str, label: &'static str, active: bool) -> Stateful<Div> {
+    fn load_more(&mut self, cx: &mut Context<Self>) {
+        if !self.is_browsing()
+            && self.catalog.state == CatalogState::Ready
+            && let Some(work) = self.catalog.more()
+        {
+            self.search_page(work, cx);
+        }
+    }
+
+    fn button(&self, id: &'static str, label: &'static str, disabled: bool) -> Stateful<Div> {
         let t = &self.tokens;
         let hover = t.colors.hover;
         div()
             .id(id)
-            .cursor_pointer()
+            .role(Role::Button)
+            .aria_label(label)
+            .aria_disabled(disabled)
             .flex_none()
-            .px(px(t.space.sm))
-            .py(px(t.space.xs))
-            .rounded(px(t.radius.sm))
-            .bg(rgb(if active {
-                t.colors.selected_fill
+            .h(px(t.metrics.control))
+            .px(px(t.space.lg))
+            .flex()
+            .items_center()
+            .justify_center()
+            .whitespace_nowrap()
+            .rounded(px(t.metrics.control_radius))
+            .bg(rgb(if disabled {
+                t.colors.fill
             } else {
                 t.colors.raised
             }))
-            .text_color(rgb(if active {
-                t.colors.selected_text
+            .border_1()
+            .border_color(rgb(if disabled {
+                t.colors.hairline
+            } else {
+                t.colors.separator
+            }))
+            .text_size(px(t.typography.label))
+            .font_weight(FontWeight(t.typography.medium_weight))
+            .text_color(rgb(if disabled {
+                t.colors.muted
             } else {
                 t.colors.text
             }))
-            .hover_style(move |style| style.bg(rgb(hover)))
+            .when(!disabled, |d| {
+                d.cursor_pointer().hover_style(move |s| s.bg(rgb(hover)))
+            })
+            .when(disabled, |d| d.opacity(0.6))
             .child(label)
     }
 
-    fn row(&self, listing: Listing) -> Div {
+    fn card(
+        &self,
+        index: usize,
+        listing: Listing,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let t = &self.tokens;
+        let hover = t.colors.hover;
         let version = listing
             .latest
             .as_ref()
@@ -362,44 +413,253 @@ impl StoreWindow {
             version
         );
         let name = if listing.name.is_empty() {
-            listing.slug
+            listing.slug.clone()
         } else {
-            listing.name
+            listing.name.clone()
         };
+        let icon = kind_icon(&listing.category);
+        let chosen = listing.clone();
         div()
+            .id(SharedString::from(format!("store-card-{}-{}", listing.slug, index)))
+            .role(Role::Button)
+            .aria_label(format!("{name}, {detail}"))
+            .cursor_pointer()
+            .flex_1()
+            .min_w(px(260.))
+            .max_w(px(420.))
+            .p(px(t.space.lg))
             .flex()
             .flex_col()
-            .flex_none()
-            .gap(px(t.space.xs))
-            .py(px(t.space.md))
-            .border_b_1()
+            .gap(px(t.space.md))
+            .rounded(px(t.radius.lg))
+            .bg(rgb(t.colors.fill))
+            .border_1()
             .border_color(rgb(t.colors.hairline))
+            .hover_style(move |style| style.bg(rgb(hover)))
             .child(
                 div()
                     .flex()
-                    .gap(px(t.space.sm))
                     .items_center()
-                    .justify_between()
+                    .gap(px(t.space.md))
                     .child(
                         div()
-                            .truncate()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(name),
+                            .flex_none()
+                            .size(px(t.metrics.form_row))
+                            .rounded(px(t.radius.md))
+                            .bg(rgb(t.colors.raised))
+                            .border_1()
+                            .border_color(rgb(t.colors.hairline))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(pm_shell::symbol::symbol(
+                                icon,
+                                t.metrics.symbol_panel,
+                                pm_shell::symbol::Weight::Medium,
+                                t.colors.secondary,
+                                window,
+                            )),
                     )
                     .child(
                         div()
-                            .truncate()
-                            .text_color(rgb(t.colors.muted))
-                            .child(detail),
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(t.space.hair))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(t.typography.reading))
+                                    .font_weight(FontWeight(t.typography.medium_weight))
+                                    .text_color(rgb(t.colors.text))
+                                    .child(name),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(t.typography.minimum))
+                                    .text_color(rgb(t.colors.muted))
+                                    .child(detail),
+                            ),
                     ),
             )
-            .when(!listing.tagline.is_empty(), |row| {
-                row.child(
+            .when(!listing.tagline.is_empty(), |card| {
+                card.child(
                     div()
+                        .text_size(px(t.typography.body))
                         .text_color(rgb(t.colors.secondary))
                         .child(listing.tagline),
                 )
             })
+            .on_click(cx.listener(move |store, _, _, cx| {
+                store.selected = Some(chosen.clone());
+                cx.notify();
+            }))
+    }
+
+    fn detail_view(
+        &self,
+        listing: &Listing,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let t = &self.tokens;
+        let name = if listing.name.is_empty() {
+            listing.slug.clone()
+        } else {
+            listing.name.clone()
+        };
+        let version = listing
+            .latest
+            .as_ref()
+            .map(|(_, v, _, _)| format!("v{v}"))
+            .unwrap_or_else(|| "—".into());
+        let fact_row = |label: &'static str, value: String| {
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(t.space.md))
+                .min_h(px(t.metrics.form_row))
+                .px(px(t.space.lg))
+                .child(
+                    div()
+                        .text_size(px(t.typography.body))
+                        .text_color(rgb(t.colors.secondary))
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(t.typography.body))
+                        .text_color(rgb(t.colors.text))
+                        .child(value),
+                )
+        };
+        let divider = || {
+            div()
+                .h(px(t.metrics.border))
+                .mx(px(t.space.lg))
+                .bg(rgb(t.colors.hairline))
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(t.space.xl))
+            .max_w(px(t.metrics.settings_column))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(t.space.lg))
+                    .p(px(t.space.xl))
+                    .rounded(px(t.radius.lg))
+                    .bg(rgb(t.colors.fill))
+                    .border_1()
+                    .border_color(rgb(t.colors.hairline))
+                    .child(
+                        div()
+                            .flex_none()
+                            .size(px(t.metrics.row * 2.))
+                            .rounded(px(t.radius.lg))
+                            .bg(rgb(t.colors.raised))
+                            .border_1()
+                            .border_color(rgb(t.colors.hairline))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(pm_shell::symbol::symbol(
+                                kind_icon(&listing.category),
+                                t.metrics.symbol_action,
+                                pm_shell::symbol::Weight::Medium,
+                                t.colors.secondary,
+                                window,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(t.space.xs))
+                            .child(
+                                div()
+                                    .text_size(px(t.typography.heading))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(t.colors.text))
+                                    .child(name),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(t.typography.minimum))
+                                    .text_color(rgb(t.colors.muted))
+                                    .child(format!(
+                                        "by @{} · {}",
+                                        listing.handle,
+                                        kind_label(&listing.category)
+                                    )),
+                            )
+                            .when(!listing.tagline.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .text_size(px(t.typography.reading))
+                                        .text_color(rgb(t.colors.secondary))
+                                        .child(listing.tagline.clone()),
+                                )
+                            }),
+                    )
+                    .child(self.button("store-detail-install", "Unavailable on Linux", true)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(t.space.sm))
+                    .child(
+                        div()
+                            .px(px(t.space.lg))
+                            .text_size(px(t.typography.label))
+                            .font_weight(FontWeight(t.typography.medium_weight))
+                            .text_color(rgb(t.colors.secondary))
+                            .child("Details"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .rounded(px(t.radius.lg))
+                            .bg(rgb(t.colors.fill))
+                            .border_1()
+                            .border_color(rgb(t.colors.hairline))
+                            .child(fact_row("Made by", format!("@{}", listing.handle)))
+                            .child(divider())
+                            .child(fact_row("Category", kind_label(&listing.category).to_owned()))
+                            .child(divider())
+                            .child(fact_row("Version", version))
+                            .child(divider())
+                            .child(fact_row("Identifier", listing.slug.clone())),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(t.space.md))
+                    .child(self.button("store-detail-back", "Back to Store", false).on_click(
+                        cx.listener(|store, _, _, cx| {
+                            store.selected = None;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(t.typography.minimum))
+                            .text_color(rgb(t.colors.muted))
+                            .child(READ_ONLY),
+                    ),
+            )
     }
 
     #[cfg(test)]
@@ -420,143 +680,537 @@ impl StoreWindow {
 }
 
 impl Render for StoreWindow {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = &self.tokens;
+        let hover = t.colors.hover;
         let state = if self.is_browsing() {
             &self.browse
         } else {
             &self.catalog.state
         };
-        let mut body = div()
+
+        let nav_row = |id: &'static str,
+                       icon: &'static str,
+                       label: &'static str,
+                       active: bool,
+                       on_pick: Option<&'static str>,
+                       cx: &mut Context<Self>| {
+            div()
+                .id(id)
+                .role(Role::Button)
+                .aria_label(label)
+                .aria_selected(active)
+                .flex_none()
+                .h(px(t.settings.sidebar_row))
+                .px(px(t.space.md))
+                .flex()
+                .items_center()
+                .gap(px(t.space.md))
+                .rounded(px(t.radius.sm))
+                .cursor_pointer()
+                .when(active, |d| d.bg(rgb(t.colors.selected_fill)))
+                .when(!active, |d| d.hover_style(move |s| s.bg(rgb(hover))))
+                .child(pm_shell::symbol::symbol(
+                    icon,
+                    t.metrics.symbol_panel,
+                    pm_shell::symbol::Weight::Regular,
+                    if active {
+                        t.colors.text
+                    } else {
+                        t.colors.secondary
+                    },
+                    window,
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .truncate()
+                        .text_size(px(t.typography.body))
+                        .font_weight(FontWeight(if active {
+                            t.typography.medium_weight
+                        } else {
+                            t.typography.regular_weight
+                        }))
+                        .text_color(rgb(if active {
+                            t.colors.text
+                        } else {
+                            t.colors.secondary
+                        }))
+                        .child(label),
+                )
+                .on_click(cx.listener(move |v, _, _, cx| match on_pick {
+                    None => v.reset(cx),
+                    Some(kind) => {
+                        let text = v
+                            .search
+                            .as_ref()
+                            .map(|field| field.read(cx).editing_text())
+                            .unwrap_or_default();
+                        v.submit(text, Some(kind), cx);
+                    }
+                }))
+        };
+
+        let search_well = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(t.space.sm))
+            .h(px(t.metrics.control))
+            .px(px(t.space.md))
+            .rounded(px(t.metrics.control_radius))
+            .bg(rgb(t.colors.field))
+            .border_1()
+            .border_color(rgb(t.colors.hairline))
+            .child(pm_shell::symbol::symbol(
+                "magnifyingglass",
+                t.metrics.symbol_inline,
+                pm_shell::symbol::Weight::Medium,
+                t.colors.muted,
+                window,
+            ))
+            .child(div().flex_1().min_w(px(0.)).h_full().children(self.search.clone()));
+
+        let sidebar = div()
+            .flex_none()
+            .w(px(t.settings.sidebar))
+            .h_full()
+            .flex()
+            .flex_col()
+            .gap(px(t.space.sm))
+            .p(px(t.space.lg))
+            .bg(rgb(t.colors.window))
+            .border_r_1()
+            .border_color(rgb(t.colors.separator))
+            .child(search_well)
+            .child(
+                div()
+                    .flex_none()
+                    .px(px(t.space.md))
+                    .pt(px(t.space.sm))
+                    .text_size(px(t.typography.minimum))
+                    .font_weight(FontWeight(t.typography.medium_weight))
+                    .text_color(rgb(t.colors.muted))
+                    .child("Discover"),
+            )
+            .child(nav_row(
+                "browse",
+                "basket.fill",
+                "Browse",
+                self.is_browsing() && self.selected.is_none(),
+                None,
+                cx,
+            ))
+            .child(
+                div()
+                    .flex_none()
+                    .px(px(t.space.md))
+                    .pt(px(t.space.sm))
+                    .text_size(px(t.typography.minimum))
+                    .font_weight(FontWeight(t.typography.medium_weight))
+                    .text_color(rgb(t.colors.muted))
+                    .child("Categories"),
+            )
+            .children(KINDS.into_iter().map(|(id, label)| {
+                nav_row(
+                    id,
+                    kind_icon(id),
+                    label,
+                    self.kind == Some(id) && self.selected.is_none(),
+                    Some(id),
+                    cx,
+                )
+            }))
+            .child(div().flex_1())
+            .child(
+                div()
+                    .flex_none()
+                    .p(px(t.space.md))
+                    .rounded(px(t.radius.md))
+                    .bg(rgb(t.colors.fill))
+                    .border_1()
+                    .border_color(rgb(t.colors.hairline))
+                    .text_size(px(t.typography.minimum))
+                    .text_color(rgb(t.colors.muted))
+                    .child(READ_ONLY),
+            );
+
+        let page_title = if let Some(listing) = &self.selected {
+            if listing.name.is_empty() {
+                listing.slug.clone()
+            } else {
+                listing.name.clone()
+            }
+        } else if !self.query.is_empty() {
+            format!("Results for “{}”", self.query)
+        } else if let Some(kind) = self.kind {
+            kind_label(kind).to_owned()
+        } else {
+            "Store".to_owned()
+        };
+
+        let header = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(t.space.md))
+            .px(px(t.space.xxl))
+            .pt(px(t.space.xl))
+            .pb(px(t.space.md))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(t.space.md))
+                    .when(self.selected.is_some(), |row| {
+                        row.child(
+                            div()
+                                .id("store-back")
+                                .role(Role::Button)
+                                .aria_label("Back")
+                                .cursor_pointer()
+                                .size(px(t.metrics.control))
+                                .rounded(px(t.metrics.control_radius))
+                                .bg(rgb(t.colors.raised))
+                                .border_1()
+                                .border_color(rgb(t.colors.hairline))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .hover_style(move |s| s.bg(rgb(hover)))
+                                .child(pm_shell::symbol::symbol(
+                                    "chevron.left",
+                                    t.metrics.symbol_inline,
+                                    pm_shell::symbol::Weight::Medium,
+                                    t.colors.text,
+                                    window,
+                                ))
+                                .on_click(cx.listener(|v, _, _, cx| {
+                                    v.selected = None;
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .child(
+                        div()
+                            .text_size(px(t.typography.heading))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(t.colors.text))
+                            .child(page_title),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(t.space.md))
+                    .child(
+                        self.button("search", "Search", false)
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                if let Some(field) = &v.search {
+                                    let text = field.read(cx).editing_text();
+                                    v.submit(text, v.kind, cx);
+                                }
+                            })),
+                    )
+                    .when(self.embedded, |row| {
+                        row.child(
+                            div()
+                                .id("store-close")
+                                .role(Role::Button)
+                                .aria_label("Close Store")
+                                .cursor_pointer()
+                                .size(px(t.metrics.control))
+                                .rounded(px(t.metrics.control_radius))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .hover_style(move |s| s.bg(rgb(hover)))
+                                .child(pm_shell::symbol::symbol(
+                                    "xmark",
+                                    t.metrics.symbol_inline,
+                                    pm_shell::symbol::Weight::Medium,
+                                    t.colors.secondary,
+                                    window,
+                                ))
+                                .on_click(cx.listener(|v, _, _, cx| {
+                                    if let Some(owner) =
+                                        v.slot_owner.as_ref().and_then(|o| o.upgrade())
+                                    {
+                                        owner.update(cx, |c, cx| c.close_tab_page("store", cx));
+                                    }
+                                })),
+                        )
+                    }),
+            );
+
+        let mut content = div()
             .id("store-results")
             .flex_1()
             .min_h(px(0.))
             .flex()
             .flex_col()
             .overflow_y_scroll()
-            .track_scroll(&self.scroll);
-        let mut empty = true;
-        if self.is_browsing() {
-            for shelf in self.shelves.iter().filter(|s| !s.items.is_empty()) {
-                empty = false;
-                body = body
-                    .child(
-                        div()
-                            .mt(px(t.space.lg))
-                            .flex_none()
-                            .text_size(px(t.typography.heading))
-                            .child(shelf.title.clone()),
-                    )
-                    .children(
-                        shelf
-                            .items
-                            .iter()
-                            .filter_map(Listing::from_value)
-                            .map(|item| self.row(item)),
-                    );
-            }
-        } else {
-            empty = self.catalog.items.is_empty();
-            body = body.children(
-                self.catalog
-                    .items
-                    .iter()
-                    .filter_map(Listing::from_value)
-                    .map(|item| self.row(item)),
-            );
-        }
-        let bottom = match state {
-            CatalogState::Failed(_) => Some("Retry"),
-            CatalogState::Ready if !self.is_browsing() && self.catalog.next_cursor.is_some() => {
-                Some("Load more")
-            }
-            _ => None,
-        };
-        let status = match state {
-            CatalogState::Idle | CatalogState::Loading => Some("Loading extensions…"),
-            CatalogState::Ready if empty => Some("No extensions found."),
-            CatalogState::Failed(_) if self.services.origin == store_origin::OFFLINE_ORIGIN => {
-                Some("This development or isolated build uses an offline Store.")
-            }
-            CatalogState::Failed(ServiceErrorCode::Offline) => {
-                Some("Couldn’t reach the Store. Check your connection and try again.")
-            }
-            CatalogState::Failed(ServiceErrorCode::InvalidData | ServiceErrorCode::TooLarge) => {
-                Some("The Store returned invalid catalog data. Please try again later.")
-            }
-            CatalogState::Failed(_) => Some("Couldn’t load the Store. Please try again later."),
-            _ => None,
-        };
-        div()
-            .id("linux-store")
-            .track_focus(&self.focus)
-            .size_full()
-            .flex()
-            .flex_col()
-            .p(px(t.space.xl))
-            .gap(px(t.space.md))
-            .bg(rgb(t.colors.panel))
-            .text_size(px(t.typography.body))
-            .text_color(rgb(t.colors.text))
-            .child(
+            .track_scroll(&self.scroll)
+            .px(px(t.space.xxl))
+            .pb(px(t.space.xxl))
+            .gap(px(t.space.xl));
+
+        if let Some(notice) = self.notice {
+            content = content.child(
                 div()
+                    .flex_none()
                     .flex()
                     .items_center()
-                    .gap(px(t.space.sm))
-                    .child(
-                        div()
-                            .text_size(px(t.typography.heading))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Store"),
-                    )
+                    .gap(px(t.space.md))
+                    .px(px(t.space.lg))
+                    .py(px(t.space.md))
+                    .rounded(px(t.radius.md))
+                    .bg(rgb(t.colors.fill))
+                    .border_1()
+                    .border_color(rgb(t.colors.hairline))
+                    .child(pm_shell::symbol::symbol(
+                        "exclamationmark.triangle.fill",
+                        t.metrics.symbol_panel,
+                        pm_shell::symbol::Weight::Medium,
+                        t.colors.warning,
+                        window,
+                    ))
                     .child(
                         div()
                             .flex_1()
                             .min_w(px(0.))
-                            .h(px(32.))
-                            .children(self.search.clone()),
-                    )
-                    .child(self.button("search", "Search", false).on_click(cx.listener(
-                        |v, _, _, cx| {
-                            if let Some(field) = &v.search {
-                                let text = field.read(cx).editing_text();
-                                v.submit(text, v.kind, cx);
-                            }
-                        },
-                    ))),
-            )
-            .child(div().text_color(rgb(t.colors.secondary)).child(READ_ONLY))
+                            .text_size(px(t.typography.body))
+                            .text_color(rgb(t.colors.text))
+                            .child(notice),
+                    ),
+            );
+        }
+
+        if let Some(listing) = self.selected.clone() {
+            content = content.child(self.detail_view(&listing, window, cx));
+        } else {
+            let mut empty = true;
+            if self.is_browsing() {
+                for shelf in self.shelves.iter().filter(|s| !s.items.is_empty()) {
+                    empty = false;
+                    let listings: Vec<Listing> = shelf
+                        .items
+                        .iter()
+                        .filter_map(Listing::from_value)
+                        .collect();
+                    content = content.child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .flex_col()
+                            .gap(px(t.space.md))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_baseline()
+                                    .gap(px(t.space.md))
+                                    .child(
+                                        div()
+                                            .text_size(px(t.typography.title))
+                                            .font_weight(FontWeight(t.typography.medium_weight))
+                                            .text_color(rgb(t.colors.text))
+                                            .child(shelf.title.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(t.typography.minimum))
+                                            .text_color(rgb(t.colors.muted))
+                                            .child(listings.len().to_string()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap(px(t.space.lg))
+                                    .children(listings.into_iter().enumerate().map(|(i, item)| {
+                                        self.card(i, item, window, cx)
+                                    })),
+                            ),
+                    );
+                }
+            } else {
+                let listings: Vec<Listing> = self
+                    .catalog
+                    .items
+                    .iter()
+                    .filter_map(Listing::from_value)
+                    .collect();
+                empty = listings.is_empty();
+                if !empty {
+                    content = content.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(t.space.lg))
+                            .children(
+                                listings
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(i, item)| self.card(i, item, window, cx)),
+                            ),
+                    );
+                }
+            }
+
+            let empty_state = match state {
+                CatalogState::Idle | CatalogState::Loading if empty => Some((
+                    "basket.fill",
+                    "Loading Extensions…",
+                    "Fetching the latest catalog from the Store.",
+                    None,
+                )),
+                CatalogState::Ready if empty => Some((
+                    "magnifyingglass",
+                    "No Extensions Found",
+                    "Try a different search term or browse another category.",
+                    Some("Browse All"),
+                )),
+                CatalogState::Failed(_)
+                    if self.services.origin == store_origin::OFFLINE_ORIGIN =>
+                {
+                    Some((
+                        "basket.fill",
+                        "Store Offline",
+                        "This development or isolated build uses an offline Store.",
+                        Some("Retry"),
+                    ))
+                }
+                CatalogState::Failed(ServiceErrorCode::Offline) => Some((
+                    "exclamationmark.triangle.fill",
+                    "Can’t Reach the Store",
+                    "Couldn’t reach the Store. Check your connection and try again.",
+                    Some("Retry"),
+                )),
+                CatalogState::Failed(
+                    ServiceErrorCode::InvalidData | ServiceErrorCode::TooLarge,
+                ) => Some((
+                    "exclamationmark.triangle.fill",
+                    "Store Data Unavailable",
+                    "The Store returned invalid catalog data. Please try again later.",
+                    Some("Retry"),
+                )),
+                CatalogState::Failed(_) => Some((
+                    "exclamationmark.triangle.fill",
+                    "Couldn’t Load the Store",
+                    "Couldn’t load the Store. Please try again later.",
+                    Some("Retry"),
+                )),
+                _ => None,
+            };
+
+            if let Some((icon, title, detail, action_label)) = empty_state {
+                let is_browse = action_label == Some("Browse All");
+                content = content.child(
+                    div()
+                        .flex_1()
+                        .min_h(px(220.))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(t.space.sm))
+                        .p(px(t.space.xxl))
+                        .child(pm_shell::symbol::symbol(
+                            icon,
+                            t.metrics.symbol_action,
+                            pm_shell::symbol::Weight::Regular,
+                            t.colors.muted,
+                            window,
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(t.typography.title))
+                                .font_weight(FontWeight(t.typography.medium_weight))
+                                .text_color(rgb(t.colors.text))
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .max_w(px(340.))
+                                .text_center()
+                                .text_size(px(t.typography.minimum))
+                                .text_color(rgb(t.colors.muted))
+                                .child(detail),
+                        )
+                        .when_some(action_label, |d, label| {
+                            d.child(
+                                self.button("more", label, false)
+                                    .mt(px(t.space.sm))
+                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                        if is_browse {
+                                            v.reset(cx);
+                                        } else {
+                                            v.retry(cx);
+                                        }
+                                    })),
+                            )
+                        }),
+                );
+            } else if !self.is_browsing() && self.catalog.next_cursor.is_some() {
+                if self.catalog.state == CatalogState::Ready {
+                    content = content.child(
+                        div().flex().justify_start().child(
+                            self.button("more", "Load More", false)
+                                .on_click(cx.listener(|v, _, _, cx| v.load_more(cx))),
+                        ),
+                    );
+                } else if self.catalog.state == CatalogState::Loading {
+                    content = content.child(
+                        div()
+                            .id("store-loading-more")
+                            .flex()
+                            .items_center()
+                            .h(px(t.metrics.control))
+                            .text_size(px(t.typography.minimum))
+                            .text_color(rgb(t.colors.muted))
+                            .child("Loading more…"),
+                    );
+                }
+            }
+        }
+
+        div()
+            .id("linux-store")
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|v, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" {
+                    if v.selected.is_some() {
+                        v.selected = None;
+                        cx.notify();
+                    } else if v.embedded
+                        && let Some(owner) = v.slot_owner.as_ref().and_then(|o| o.upgrade())
+                    {
+                        owner.update(cx, |c, cx| c.close_tab_page("store", cx));
+                    }
+                }
+            }))
+            .size_full()
+            .flex()
+            .flex_row()
+            .bg(rgb(t.colors.panel))
+            .font_family(pm_design::TEXT_FONT)
+            .text_size(px(t.typography.body))
+            .text_color(rgb(t.colors.text))
+            .child(sidebar)
             .child(
                 div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .h_full()
                     .flex()
-                    .flex_wrap()
-                    .gap(px(t.space.xs))
-                    .child(
-                        self.button("browse", "Browse", self.is_browsing())
-                            .on_click(cx.listener(|v, _, _, cx| v.reset(cx))),
-                    )
-                    .children(KINDS.into_iter().map(|(id, label)| {
-                        self.button(id, label, self.kind == Some(id))
-                            .on_click(cx.listener(move |v, _, _, cx| {
-                                let text = v
-                                    .search
-                                    .as_ref()
-                                    .map(|field| field.read(cx).editing_text())
-                                    .unwrap_or_default();
-                                v.submit(text, Some(id), cx);
-                            }))
-                    })),
+                    .flex_col()
+                    .child(header)
+                    .child(content),
             )
-            .children(
-                self.notice
-                    .map(|notice| div().text_color(rgb(t.colors.warning)).child(notice)),
-            )
-            .child(body)
-            .children(status.map(|text| div().text_color(rgb(t.colors.secondary)).child(text)))
-            .children(bottom.map(|label| {
-                self.button("more", label, false)
-                    .on_click(cx.listener(|v, _, _, cx| v.retry(cx)))
-            }))
     }
 }
 

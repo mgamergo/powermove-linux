@@ -479,9 +479,16 @@ fn render<H: TakesPanelController>(
 ) -> AnyElement {
     let t = v.takes_tokens();
     let Some(project) = v.takes_published().as_deref().and_then(document_id) else {
-        return pm_shell::view::empty_state(&t, "No Takes", "Open a project to save takes.")
-            .size_full()
-            .into_any_element();
+        return pm_shell::kit::empty_state(
+            &t,
+            "square.stack.3d.up",
+            "No Takes",
+            "Open a project to save takes.",
+        )
+        .size_full()
+        .justify_center()
+        .p(px(t.metrics.inset))
+        .into_any_element();
     };
     if v.takes_state().project.as_deref() != Some(project.as_str()) && !v.takes_state().loading {
         v.takes_state().rows.clear();
@@ -491,19 +498,29 @@ fn render<H: TakesPanelController>(
     let (c, m, ty) = (&t.colors, &t.metrics, &t.typography);
     let height = (bounds.h - m.header).max(0.);
     let busy = v.takes_state().busy;
+    let hover = c.hover;
     let save = div()
         .id("takes-save")
         .role(Role::Button)
         .aria_label("Save Take")
+        .aria_disabled(busy)
         .flex_none()
         .h(px(m.control))
-        .px(px(m.inset))
+        .px(px(t.space.lg))
         .flex()
         .items_center()
+        .justify_center()
+        .whitespace_nowrap()
         .rounded(px(m.control_radius))
-        .bg(rgb(c.field))
-        .when(!busy, |d| d.hover_style(|s| s.bg(rgb(c.hover))))
-        .text_size(px(ty.reading))
+        .bg(rgb(if busy { c.fill } else { c.raised }))
+        .border_1()
+        .border_color(rgb(if busy { c.hairline } else { c.separator }))
+        .when(!busy, |d| {
+            d.cursor_pointer().hover_style(move |s| s.bg(rgb(hover)))
+        })
+        .when(busy, |d| d.opacity(0.55))
+        .text_size(px(ty.label))
+        .font_weight(FontWeight(ty.medium_weight))
         .text_color(rgb(if busy { c.muted } else { c.text }))
         .child("Save Take")
         .on_click(cx.listener(|v, _, _, cx| v.save_take_action(cx)));
@@ -515,23 +532,27 @@ fn render<H: TakesPanelController>(
         .flex_col()
         .w_full()
         .h(px(height))
-        .p(px(m.gap))
+        .p(px(m.inset))
         .text_size(px(ty.body));
     if v.takes_state().rows.is_empty() && !v.takes_state().loading {
         body = body.child(
-            pm_shell::view::empty_state(
+            pm_shell::kit::empty_state(
                 &t,
+                "square.stack.3d.up",
                 "No Takes",
                 "Save a take before exploring a new motion direction.",
             )
+            .w_full()
             .flex_1()
-            .child(save.mt(px(m.gap))),
+            .justify_center()
+            .child(save.mt(px(t.space.sm))),
         );
     } else {
         let mut list = div()
             .id("takes-rows")
             .flex()
             .flex_col()
+            .gap(px(t.space.hair))
             .flex_1()
             .min_h_0()
             .overflow_y_scroll();
@@ -549,9 +570,10 @@ fn render<H: TakesPanelController>(
                     .items_center()
                     .flex_none()
                     .h(px(m.row))
-                    .px(px(m.gap))
+                    .px(px(t.space.md))
                     .rounded(px(m.inner_radius))
-                    .hover_style(|s| s.bg(rgb(c.hover)))
+                    .cursor_pointer()
+                    .hover_style(move |s| s.bg(rgb(hover)))
                     .tooltip(pm_shell::view::tooltip(&t, tip))
                     .child(
                         div()
@@ -564,7 +586,9 @@ fn render<H: TakesPanelController>(
                     .child(
                         div()
                             .flex_none()
-                            .pl(px(m.gap))
+                            .pl(px(t.space.md))
+                            .text_size(px(ty.minimum))
+                            .font_features(pm_shell::kit::tabular())
                             .text_color(rgb(c.muted))
                             .child(short),
                     )
@@ -593,8 +617,8 @@ fn render<H: TakesPanelController>(
             div()
                 .flex()
                 .items_center()
-                .gap(px(m.gap))
-                .pt(px(m.gap))
+                .gap(px(t.space.md))
+                .pt(px(t.space.md))
                 .child(save)
                 .child(
                     div()

@@ -647,12 +647,16 @@ fn render<H: ShaderPanelController>(
         })
     };
     let Some((field, locked, status, compiling)) = open else {
-        return pm_shell::view::empty_state(
+        return pm_shell::kit::empty_state(
             &t,
+            "chevron.left.forwardslash.chevron.right",
             "No Shader Layers",
             "This project does not contain any editable shader layers.",
         )
+        .w_full()
         .h(px(height))
+        .justify_center()
+        .p(px(m.inset))
         .into_any_element();
     };
     let (ok, text) = if locked {
@@ -682,6 +686,7 @@ fn render<H: ShaderPanelController>(
         .enumerate()
         .map(|(i, p)| MenuEntry::item(p.name.clone(), format!("shader.preset:{i}")))
         .collect();
+    let hover = c.hover;
     let button = |id: &'static str, label: &'static str| {
         div()
             .id(id)
@@ -689,14 +694,19 @@ fn render<H: ShaderPanelController>(
             .aria_label(label)
             .flex_none()
             .h(px(m.control))
-            .px(px(m.gap * 1.5))
+            .px(px(t.space.lg))
             .flex()
             .items_center()
+            .justify_center()
+            .whitespace_nowrap()
             .rounded(px(m.control_radius))
-            .bg(rgb(c.field))
+            .bg(rgb(c.raised))
             .border_1()
-            .border_color(rgb(c.hairline))
-            .text_size(px(ty.body))
+            .border_color(rgb(c.separator))
+            .cursor_pointer()
+            .hover_style(move |s| s.bg(rgb(hover)))
+            .text_size(px(ty.label))
+            .font_weight(FontWeight(ty.medium_weight))
             .text_color(rgb(c.text))
             .child(label)
     };
@@ -728,7 +738,14 @@ fn render<H: ShaderPanelController>(
         )))
         .child(
             button("shader-compile", "Compile")
-                .tooltip(pm_shell::view::tooltip(&t, "Compile · ⌘Return"))
+                .tooltip(pm_shell::view::tooltip(
+                    &t,
+                    if cfg!(target_os = "linux") {
+                        format!("Compile · {}", pm_shell::menu::linux_shortcut("cmd+enter"))
+                    } else {
+                        "Compile · ⌘Return".to_owned()
+                    },
+                ))
                 .on_click(cx.listener(|v, _, _, cx| v.shader_compile(cx))),
         );
     div()
@@ -738,12 +755,29 @@ fn render<H: ShaderPanelController>(
         .flex()
         .flex_col()
         .on_key_down(cx.listener(|v, e: &KeyDownEvent, _, cx| {
-            if e.keystroke.key == "enter" && e.keystroke.modifiers.platform {
+            if e.keystroke.key == "enter" && e.keystroke.modifiers.secondary() {
                 v.shader_compile(cx);
                 cx.stop_propagation();
             }
         }))
-        .child(div().flex_1().min_h(px(0.)).p(px(m.gap)).child(field))
+        .child(
+            div()
+                .flex_1()
+                .min_h(px(0.))
+                .p(px(m.inset))
+                .child(
+                    div()
+                        .size_full()
+                        .when(cfg!(target_os = "linux"), |d| {
+                            d.p(px(t.space.md))
+                                .rounded(px(m.control_radius))
+                                .bg(rgb(c.field))
+                                .border_1()
+                                .border_color(rgb(c.hairline))
+                        })
+                        .child(field),
+                ),
+        )
         .child(bar)
         .into_any_element()
 }

@@ -53,9 +53,23 @@ pub(crate) fn overlay(
         format!("Drop to add {name} as editable shapes")
     };
     let subtitle = if flat {
-        "Release ⌥ to add it as editable shapes"
+        #[cfg(target_os = "linux")]
+        {
+            "Release Alt to add it as editable shapes"
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            "Release ⌥ to add it as editable shapes"
+        }
     } else {
-        "Hold ⌥ to add it as a flat image instead"
+        #[cfg(target_os = "linux")]
+        {
+            "Hold Alt to add it as a flat image instead"
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            "Hold ⌥ to add it as a flat image instead"
+        }
     };
     Some(
         div()

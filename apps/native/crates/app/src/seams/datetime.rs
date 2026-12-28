@@ -1,4 +1,5 @@
 //! Host date formatting behind a small platform seam.
+#![cfg_attr(target_os = "linux", allow(dead_code))]
 
 /// A moment as the host writes a short day and time ("Nov 14, 11:12 PM" on
 /// macOS). Linux has no equivalent single system formatter in the app's GPUI

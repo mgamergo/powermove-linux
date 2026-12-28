@@ -5,9 +5,7 @@
 //! its application-runtime facts, key recording state and menu answers.
 use crate::seams::modal::{ModalHost, ModalPlacement};
 use crate::session::Controller;
-use gpui::{
-    Context, Entity, KeyDownEvent, SharedString, WeakEntity, Window, div, prelude::*, px, rgb,
-};
+use gpui::{Context, Entity, KeyDownEvent, Window, prelude::*};
 use pm_builtins::{Builtins, PlatformRequest, Publication};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -30,6 +28,7 @@ fn panel_menu_rows(
         let Some(label) = row["label"].as_str() else {
             continue;
         };
+        let label = pm_shell::strings::linux_copy(&pm_shell::strings::key_names(label)).into_owned();
         if let Some(children) = row["children"].as_array() {
             rows.push(pm_shell::MenuEntry::submenu(
                 label,
@@ -53,189 +52,6 @@ fn panel_menu_rows(
         }
     }
     rows
-}
-
-fn agent_menu_rows(values: &[Value], token: &str) -> Vec<pm_shell::MenuEntry> {
-    let mut rows = Vec::new();
-    let mut last_category: Option<&str> = None;
-    for (index, row) in values.iter().enumerate() {
-        let Some(label) = row["label"].as_str() else {
-            continue;
-        };
-        let category = row["category"].as_str();
-        if category.is_some() && category != last_category {
-            rows.push(pm_shell::MenuEntry::header(category.unwrap_or_default()));
-        }
-        last_category = category;
-        let informational = row["informational"] == true || row["kind"] == "heading";
-        let mut item = if informational {
-            pm_shell::MenuEntry::header(label)
-        } else {
-            pm_shell::MenuEntry::item(label, format!("linux.panel.menu.{token}.{index}"))
-                .checked(row["checked"] == true)
-        };
-        item.enabled = !informational
-            && row["disabled"] != true
-            && row["kind"] != "status"
-            && row["value"].as_str().is_some_and(|value| !value.is_empty());
-        rows.push(item);
-        if row["separatorAfter"] == true {
-            rows.push(pm_shell::MenuEntry::separator());
-        }
-    }
-    rows
-}
-
-fn settings_navigation(
-    sidebar: &Value,
-    runtime: Arc<Builtins>,
-    tokens: &pm_design::Tokens,
-) -> gpui::AnyElement {
-    let active = sidebar["active"].as_str();
-    let inset = tokens.settings.sidebar_inset;
-    div()
-        .id("settings-sections")
-        .debug_selector(|| "settings-sections".into())
-        .role(gpui::Role::TabList)
-        .w(px(tokens.settings.sidebar))
-        .flex_none()
-        .h_full()
-        .overflow_y_scroll()
-        .p(px(inset))
-        .bg(rgb(tokens.colors.panel))
-        .children(
-            sidebar["sections"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|section| {
-                    let id = section["id"].as_str()?.to_owned();
-                    let title = section["title"].as_str()?.to_owned();
-                    let selected = active == Some(id.as_str());
-                    let debug_id = id.clone();
-                    let runtime = runtime.clone();
-                    Some(
-                        div()
-                            .id(SharedString::from(id.clone()))
-                            .debug_selector(move || debug_id.clone())
-                            .role(gpui::Role::Tab)
-                            .aria_selected(selected)
-                            .h(px(tokens.settings.sidebar_row))
-                            .px(px(tokens.space.sm))
-                            .rounded(px(tokens.radius.sm))
-                            .flex()
-                            .items_center()
-                            .text_size(px(tokens.typography.body))
-                            .text_color(rgb(tokens.colors.text))
-                            .when(selected, |row| row.bg(rgb(tokens.colors.selected_fill)))
-                            .hover_style(|style| style.bg(rgb(tokens.colors.hover)))
-                            .cursor_pointer()
-                            .focusable()
-                            .tab_stop(true)
-                            .child(title)
-                            .on_click(move |_, _, cx| {
-                                if let Ok(ticket) =
-                                    runtime.panel_act("settings", &json!({"select":id}))
-                                {
-                                    cx.background_spawn(async move {
-                                        let _ = ticket.await;
-                                    })
-                                    .detach();
-                                }
-                            }),
-                    )
-                }),
-        )
-        .into_any_element()
-}
-
-/// Draws the close button's cross, whose symbol needs the frame's window.
-#[derive(gpui::IntoElement)]
-struct CloseGlyph {
-    size: f32,
-    ink: u32,
-}
-
-impl gpui::RenderOnce for CloseGlyph {
-    fn render(self, window: &mut Window, _: &mut gpui::App) -> impl gpui::IntoElement {
-        let weight = pm_shell::symbol::Weight::Regular;
-        pm_shell::symbol::symbol("xmark", self.size, weight, self.ink, window)
-    }
-}
-
-fn settings_content(
-    view: Entity<crate::v4_view::SurfaceView>,
-    sidebar: Value,
-    runtime: Arc<Builtins>,
-    tokens: pm_design::Tokens,
-    controller: WeakEntity<Controller>,
-) -> gpui::AnyElement {
-    let title = sidebar["sections"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|section| section["id"] == sidebar["active"])
-        .and_then(|section| section["title"].as_str())
-        .unwrap_or("Settings")
-        .to_owned();
-    let hover = tokens.colors.hover;
-    let header = div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_between()
-        .h(px(tokens.settings.header_height))
-        .my(px(tokens.space.sm))
-        .child(
-            div()
-                .text_size(px(tokens.typography.heading))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(rgb(tokens.colors.text))
-                .child(title),
-        )
-        .child(
-            div()
-                .id("settings-close")
-                .debug_selector(|| "settings-close".into())
-                .role(gpui::Role::Button)
-                .aria_label("Close Settings")
-                .focusable()
-                .tab_stop(true)
-                .size(px(tokens.metrics.control))
-                .rounded(px(tokens.metrics.control_radius))
-                .flex()
-                .items_center()
-                .justify_center()
-                .hover_style(move |style| style.bg(rgb(hover)))
-                .cursor_pointer()
-                .child(CloseGlyph {
-                    size: tokens.metrics.symbol_panel,
-                    ink: tokens.colors.secondary,
-                })
-                .on_click(move |_, _, cx| {
-                    let _ = controller.update(cx, |v, cx| v.close_settings_sheet(cx));
-                }),
-        );
-    div()
-        .size_full()
-        .flex()
-        .overflow_hidden()
-        .rounded(px(tokens.radius.xl))
-        .bg(rgb(tokens.colors.panel))
-        .child(settings_navigation(&sidebar, runtime, &tokens))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .min_h_0()
-                .flex()
-                .flex_col()
-                .overflow_hidden()
-                .px(px(tokens.settings.page_inset))
-                .child(header)
-                .child(div().flex_1().min_h_0().child(view)),
-        )
-        .into_any_element()
 }
 
 impl Controller {
@@ -343,6 +159,7 @@ impl Controller {
             "time": self.time(),
             "playing": false,
             "skimming": self.skimming.on,
+            "reduceInterfaceMotion": pm_shell::reduce_interface_motion(),
             "shortcuts": self.shortcuts_page,
             "mediaSettings": crate::pro_media::linux_settings_fact(&self.pro_media),
             "storageSettings": self.storage_settings_fact(),
@@ -350,6 +167,7 @@ impl Controller {
             "settingsVersion": crate::version::current_version(),
             "agentPopover": false,
             "agentClients": agent_clients,
+            "userMcp": crate::user_mcp::fact(cx),
             "cloud": crate::cloud::fact(cx),
         });
         cx.background_executor()
@@ -532,6 +350,33 @@ impl Controller {
         cx: &mut Context<Self>,
     ) {
         if self.builtins.settings_modal.is_some() {
+            if let Some(page) = self.builtins.settings_page.take() {
+                let application = self.builtins.settings_sheet_application;
+                let runtime = if application {
+                    self.builtins.application_runtime.clone()
+                } else {
+                    self.builtins.runtime.clone()
+                };
+                if let Some(runtime) = runtime
+                    && let Ok(ticket) = runtime.panel_act("settings", &json!({"select": page}))
+                {
+                    let done = cx.background_spawn(async move {
+                        let _ = pollster::block_on(ticket);
+                    });
+                    cx.spawn(async move |this, cx| {
+                        done.await;
+                        let _ = this.update(cx, |ctrl, cx| {
+                            if application {
+                                ctrl.drain_application_builtins(&runtime, cx);
+                            } else {
+                                ctrl.drain_builtins(cx);
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
+            }
             self.refresh_settings_sheet(cx);
             return;
         }
@@ -562,12 +407,22 @@ impl Controller {
             .modal()
             .reserve(ModalPlacement::Sheet(owner));
         self.builtins.settings_modal = Some(modal);
-        // A field behind the sheet stops taking what is typed.
-        window.blur(cx);
+        // A field behind the sheet stops taking what is typed, and the first
+        // Tab lands on the first control in the active Settings page.
+        let _ = self
+            .builtins
+            .settings_sheet_focus
+            .get_or_insert_with(|| cx.focus_handle().tab_stop(false));
+        let page_focus = self
+            .builtins
+            .settings_page_focus
+            .get_or_insert_with(|| cx.focus_handle().tab_stop(false))
+            .clone();
+        window.focus(&page_focus, cx);
         self.builtins.settings_sheet_application = application;
         self.pro_media.refresh_usage();
         self.refresh_storage(cx);
-        self.present_settings_sheet(view, runtime, cx);
+        self.present_settings_sheet(view, runtime, Some(window), cx);
         cx.notify();
     }
 
@@ -575,6 +430,7 @@ impl Controller {
         &mut self,
         view: Entity<crate::v4_view::SurfaceView>,
         runtime: Arc<Builtins>,
+        window: Option<&Window>,
         cx: &mut Context<Self>,
     ) {
         let Some(modal) = self.builtins.settings_modal else {
@@ -582,25 +438,45 @@ impl Controller {
         };
         let tokens = self.host.borrow().tokens().clone();
         let sidebar = self.builtins.settings_sidebar.clone();
-        let width = tokens.settings.window_width;
-        let height = tokens.settings.window_default_height;
-        let controller = cx.weak_entity();
-        let content = std::rc::Rc::new(move || {
-            let content = settings_content(
-                view.clone(),
-                sidebar.clone(),
-                runtime.clone(),
-                tokens.clone(),
-                controller.clone(),
-            );
-            gpui::div()
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(gpui::div().w(px(width)).h(px(height)).child(content))
-                .into_any_element()
-        });
+        let application = self.builtins.settings_sheet_application;
+        let sheet_focus = self
+            .builtins
+            .settings_sheet_focus
+            .get_or_insert_with(|| cx.focus_handle().tab_stop(false))
+            .clone();
+        let page_focus = self
+            .builtins
+            .settings_page_focus
+            .get_or_insert_with(|| cx.focus_handle().tab_stop(false))
+            .clone();
+        let sheet = if let Some(existing) = self.builtins.settings_chrome.clone() {
+            existing.update(cx, |s, cx| {
+                s.update_state(view, sidebar, runtime, tokens, application, cx);
+            });
+            existing
+        } else {
+            let Some(window) = window else {
+                return;
+            };
+            let controller = cx.weak_entity();
+            let created = cx.new(|cx| {
+                crate::settings_form::SettingsSheet::new(
+                    view,
+                    sidebar,
+                    runtime,
+                    tokens,
+                    controller,
+                    application,
+                    sheet_focus,
+                    page_focus,
+                    window,
+                    cx,
+                )
+            });
+            self.builtins.settings_chrome = Some(created.clone());
+            created
+        };
+        let content = std::rc::Rc::new(move || sheet.clone().into_any_element());
         self.compile_sheet_host
             .borrow()
             .modal()
@@ -621,12 +497,13 @@ impl Controller {
             self.builtins.views.get("settings").cloned()
         };
         if let (Some(view), Some(runtime)) = (view, runtime) {
-            self.present_settings_sheet(view, runtime, cx);
+            self.present_settings_sheet(view, runtime, None, cx);
         }
     }
 
     pub(crate) fn close_settings_sheet(&mut self, cx: &mut Context<Self>) {
         self.cancel_compile_shortcut_recording(cx);
+        self.builtins.settings_chrome = None;
         if let Some(id) = self.builtins.settings_modal.take() {
             self.compile_sheet_host.borrow().modal().dismiss(id, cx);
             cx.notify();
@@ -649,13 +526,55 @@ impl Controller {
             if self.capture_compile_shortcut_key(event, cx) {
                 return true;
             }
-            let close = event.keystroke.key == "escape"
+            let m = event.keystroke.modifiers;
+            if event.keystroke.key == "tab" && !m.platform && !m.control && !m.alt && !m.function {
+                if m.shift {
+                    window.focus_prev(cx);
+                } else {
+                    window.focus_next(cx);
+                }
+                if let Some(sheet) = self.builtins.settings_sheet_focus.as_ref()
+                    && !sheet.contains_focused(window, cx)
+                {
+                    window.focus(sheet, cx);
+                    window.focus_next(cx);
+                }
+                cx.notify();
+                return true;
+            }
+            let escape = event.keystroke.key == "escape"
                 && !event.keystroke.modifiers.modified()
                 && !window.has_focused_text_input();
-            if close {
-                self.close_settings_sheet(cx);
+            if escape {
+                let application = self.builtins.settings_sheet_application;
+                let runtime = if application {
+                    self.builtins.application_runtime.clone()
+                } else {
+                    self.builtins.runtime.clone()
+                };
+                if let Some(runtime) = runtime
+                    && let Ok(ticket) = runtime.panel_act("settings", &json!({ "escape": true }))
+                {
+                    let done = cx.background_spawn(async move {
+                        let _ = pollster::block_on(ticket);
+                    });
+                    cx.spawn(async move |this, cx| {
+                        done.await;
+                        let _ = this.update(cx, |ctrl, cx| {
+                            if application {
+                                ctrl.drain_application_builtins(&runtime, cx);
+                            } else {
+                                ctrl.drain_builtins(cx);
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                } else {
+                    self.close_settings_sheet(cx);
+                }
             }
-            return close;
+            return escape;
         }
         if self.builtins.export_modal == Some(active)
             && let Some(view) = self.builtins.views.get("export").cloned()
@@ -800,7 +719,7 @@ impl Controller {
                 self.agent_platform(runtime.clone(), operation, &request.input, cx)
             }
             "agentMenu" => {
-                self.compile_agent_menu(runtime, request, cx);
+                self.open_agent_menu(runtime, request, cx);
                 return true;
             }
             "contextMenu" | "effectMenu" | "fontMenu" | "project.menu" | "partMenu" => {
@@ -881,59 +800,6 @@ impl Controller {
         self.present_compile_menu(runtime, request, options, entries, answer, cx);
     }
 
-    pub(crate) fn compile_agent_menu(
-        &mut self,
-        runtime: &Arc<Builtins>,
-        request: &PlatformRequest,
-        cx: &mut Context<Self>,
-    ) {
-        if request.input["refresh"] == true {
-            if let Some(menu) = self
-                .builtins
-                .panel_menus
-                .values_mut()
-                .find(|menu| menu.panel == "agent")
-            {
-                menu.options = request.input["options"]
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default();
-            }
-            runtime.platform_reply(request.id, Ok(Value::Null));
-            return;
-        }
-        let options = request.input["options"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        if options.is_empty() {
-            runtime.platform_reply(request.id, Ok(Value::Null));
-            return;
-        }
-        let token = format!("{}:{}:{}", request.panel, request.generation, request.id);
-        let stale: Vec<String> = self
-            .builtins
-            .panel_menus
-            .iter()
-            .filter(|(_, menu)| menu.panel == "agent")
-            .map(|(token, _)| token.clone())
-            .collect();
-        for stale in stale {
-            if let Some(menu) = self.builtins.panel_menus.remove(&stale) {
-                menu.runtime.platform_reply(menu.request, Ok(Value::Null));
-            }
-        }
-        let entries = agent_menu_rows(&options, &token);
-        self.present_compile_menu(
-            runtime,
-            request,
-            options,
-            entries,
-            PanelMenuAnswer::AgentValue,
-            cx,
-        );
-    }
-
     /// A row or cancellation of the shell popup answering a panel chooser.
     pub(crate) fn compile_panel_menu_command(
         &mut self,
@@ -960,7 +826,6 @@ impl Controller {
             .map(|item| match menu.answer {
                 PanelMenuAnswer::Index => json!(index),
                 PanelMenuAnswer::Id => item["id"].clone(),
-                PanelMenuAnswer::AgentValue => item["value"].clone(),
             })
             .unwrap_or(Value::Null);
         menu.runtime.platform_reply(menu.request, Ok(value));

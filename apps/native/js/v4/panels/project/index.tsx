@@ -776,7 +776,14 @@ export function ProjectView(props: ProjectViewProps) {
         {...rowHandlers(row)}
       >
         {tile(row, false)}
-        <div style={{ display: "flex", flexDirection: "column" }}>
+        <div
+          style={{
+            display: "flex",
+            flexDirection: "column",
+            minWidth: 0,
+            overflow: "hidden",
+          }}
+        >
           {nameText(row)}
           <text
             title={detailLine(row)}
@@ -886,6 +893,7 @@ export function ProjectView(props: ProjectViewProps) {
             display: "flex",
             flexDirection: "row",
             alignItems: "center",
+            gap: token("space.xs"),
           }}
         >
           {props.viewMode && props.onViewMode ? (

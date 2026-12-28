@@ -429,13 +429,29 @@ impl GizmoSurface {
                             .copied()
                             .unwrap_or_default()
                     });
+            #[cfg(target_os = "linux")]
+            let pen_break = ("Alt", "break handle");
+            #[cfg(not(target_os = "linux"))]
+            let pen_break = ("⌥", "break handle");
+            #[cfg(target_os = "linux")]
+            let pen_finish = ("Enter", "finish");
+            #[cfg(not(target_os = "linux"))]
+            let pen_finish = ("↵", "finish");
             let pen = [
                 ("", "Click to add a point"),
                 ("", "Drag to curve"),
                 ("", "Click the first point to close"),
-                ("⌥", "break handle"),
-                ("↵", "finish"),
+                pen_break,
+                pen_finish,
             ];
+            #[cfg(target_os = "linux")]
+            let edit_multi = ("Shift", "click or marquee to multi-select");
+            #[cfg(not(target_os = "linux"))]
+            let edit_multi = ("⇧", "click or marquee to multi-select");
+            #[cfg(target_os = "linux")]
+            let edit_del = ("Backspace", "delete");
+            #[cfg(not(target_os = "linux"))]
+            let edit_del = ("⌫", "delete");
             let edit = [
                 (
                     "",
@@ -446,10 +462,18 @@ impl GizmoSurface {
                     },
                 ),
                 ("", "Double-click a point: corner ↔ smooth"),
-                ("⇧", "click or marquee to multi-select"),
-                ("⌫", "delete"),
+                edit_multi,
+                edit_del,
                 ("esc", "done"),
             ];
+            #[cfg(target_os = "linux")]
+            let jump_keys = format!(
+                "{} / {}",
+                pm_shell::menu::linux_shortcut("alt+left"),
+                pm_shell::menu::linux_shortcut("alt+right")
+            );
+            #[cfg(target_os = "linux")]
+            let ghost_key = pm_shell::menu::linux_shortcut("shift+g");
             let animated = [
                 (
                     "",
@@ -459,7 +483,13 @@ impl GizmoSurface {
                         Ghosts::Off => "Move points to add a keyframe",
                     },
                 ),
+                #[cfg(target_os = "linux")]
+                (jump_keys.as_str(), "jump between keys"),
+                #[cfg(not(target_os = "linux"))]
                 ("⌥← / ⌥→", "jump between keys"),
+                #[cfg(target_os = "linux")]
+                (ghost_key.as_str(), "cycle ghosts"),
+                #[cfg(not(target_os = "linux"))]
                 ("⇧G", "cycle ghosts"),
                 ("K", "key Path"),
                 ("esc", "done"),
@@ -532,7 +562,7 @@ impl GizmoSurface {
                             .corner(tokens, radius)
                             .bg(rgb(tokens.colors.fill_strong))
                             .text_role(tokens, Text::Caption)
-                            .child(*key),
+                            .child((*key).to_owned()),
                     );
                 }
                 bar = bar.child(hint.child(*label));
@@ -568,7 +598,11 @@ impl GizmoSurface {
                 Some(Hover::Segment(_))
             )
         {
-            chips.push(self.pin_chip(frame, at, "Click to insert · ⌘-drag to bend"));
+            #[cfg(target_os = "linux")]
+            let hint = "Click to insert · Ctrl-drag to bend";
+            #[cfg(not(target_os = "linux"))]
+            let hint = "Click to insert · ⌘-drag to bend";
+            chips.push(self.pin_chip(frame, at, hint));
         }
         if let Some(pair) = morph {
             let from = key_label(pair.from);

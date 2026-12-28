@@ -87,7 +87,13 @@ function Group(props: { label: string; children: ComponentChildren }) {
     Array.isArray(props.children) ? props.children.flat() : [props.children]
   ).filter((row) => row !== null && row !== undefined && row !== false);
   return (
-    <UI.FormGroup title={props.label}>
+    <UI.FormGroup
+      title={props.label}
+      style={{
+        borderWidth: token("metrics.border"),
+        borderColor: token("colors.hairline"),
+      }}
+    >
       {rows.flatMap((row, i) =>
         i === 0 ? [row] : [<Hairline key={`hairline.${i}`} />, row],
       )}
@@ -353,12 +359,21 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
               label="Back to export settings"
               title="Back"
               attr={{ symbol: "chevron.left" }}
+              style={{
+                width: token("metrics.control"),
+                height: token("metrics.control"),
+                borderRadius: token("metrics.control_radius"),
+              }}
               onClick={() => model.backToSettings()}
             />
           ) : null}
           <text
             role="heading"
-            style={{ ...text, fontWeight: token("typography.display_weight") }}
+            style={{
+              ...text,
+              fontSize: token("typography.heading"),
+              fontWeight: token("typography.display_weight"),
+            }}
           >
             {currentProgress
               ? `Exporting “${currentName}”`
@@ -372,6 +387,11 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
           label="Close export"
           title="Close"
           attr={{ symbol: "xmark" }}
+          style={{
+            width: token("metrics.control"),
+            height: token("metrics.control"),
+            borderRadius: token("metrics.control_radius"),
+          }}
           disabled={
             !!s.destinationChoosing || s.run.phase === "choosingDestination"
           }
@@ -482,19 +502,21 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
         </scroll>
       ) : (
         <>
-          <UI.SegmentedControl
-            id="export.kind"
-            label="Export type"
-            value={model.kind}
-            options={kinds}
-            disabled={busy}
-            style={{ flexShrink: 0 }}
-            data-pm-variant="glass"
-            onChange={(kind) => {
-              model.chooseKind(kind as "video" | "images" | "project");
-              setTimeout(() => watch(model.refreshPlan()), 0);
-            }}
-          />
+          <div style={{ display: "flex", flexDirection: "row", flexShrink: 0 }}>
+            <UI.SegmentedControl
+              id="export.kind"
+              label="Export type"
+              value={model.kind}
+              options={kinds}
+              disabled={busy}
+              style={{ flexGrow: 1, flexShrink: 0 }}
+              data-pm-variant="glass"
+              onChange={(kind) => {
+                model.chooseKind(kind as "video" | "images" | "project");
+                setTimeout(() => watch(model.refreshPlan()), 0);
+              }}
+            />
+          </div>
           <text
             id="export.description"
             style={{
@@ -950,6 +972,15 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
           }
           active={model.queueOpen}
           disabled={currentProgress}
+          style={{
+            height: token("metrics.control"),
+            paddingLeft: token("space.lg"),
+            paddingRight: token("space.lg"),
+            borderRadius: token("metrics.control_radius"),
+            background: token(model.queueOpen ? "colors.selected_fill" : "colors.raised"),
+            borderWidth: token("metrics.border"),
+            borderColor: token("colors.hairline"),
+          }}
           onClick={() =>
             model.queueOpen ? model.backToSettings() : model.showQueue()
           }

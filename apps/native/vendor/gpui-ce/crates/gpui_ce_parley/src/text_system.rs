@@ -2281,12 +2281,11 @@ fn face_families<'a>(
         name
     };
 
-    is_system_font
-        .then_some(FontFamilyName::Generic(GenericFamily::SystemUi))
-        .into_iter()
-        .chain(std::iter::once(FontFamilyName::Named(Cow::Borrowed(
-            family,
-        ))))
+    std::iter::once(FontFamilyName::Named(Cow::Borrowed(family))).chain(
+        is_system_font
+            .then_some(FontFamilyName::Generic(GenericFamily::SystemUi))
+            .into_iter(),
+    )
 }
 
 impl PlatformTextSystem for ParleyTextSystem {

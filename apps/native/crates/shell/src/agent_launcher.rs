@@ -114,13 +114,16 @@ impl Launcher {
             .any(|t| t.attention && !self.seen_attention.contains(&t.id))
     }
     pub fn tooltip(&self, now: u64) -> String {
-        let label = match self.tone() {
-            Tone::Idle => "Ask the agent (⌘⇧K)",
-            Tone::Working => "Agent is working",
-            Tone::Done => "Agent finished · Unseen",
-            Tone::Attention => "Agent needs your answer",
+        #[cfg(target_os = "linux")]
+        let idle = format!("Ask the agent ({})", crate::menu::linux_shortcut("cmd+shift+k"));
+        #[cfg(not(target_os = "linux"))]
+        let idle = "Ask the agent (⌘⇧K)".to_owned();
+        let mut s = match self.tone() {
+            Tone::Idle => idle,
+            Tone::Working => "Agent is working".to_owned(),
+            Tone::Done => "Agent finished · Unseen".to_owned(),
+            Tone::Attention => "Agent needs your answer".to_owned(),
         };
-        let mut s = label.to_owned();
         if let Some(t) = self.snapshot.tasks.iter().find(|t| t.running) {
             s += &format!(", running {}", elapsed(now.saturating_sub(t.started_at)));
         }

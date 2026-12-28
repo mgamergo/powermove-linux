@@ -88,6 +88,8 @@ pub mod menu;
 pub use menu::{MenuEntry, opens_in_place, project_menu_entries};
 mod host_contract;
 pub mod icons;
+#[cfg(target_os = "linux")]
+mod icons_linux;
 pub mod menu_input;
 
 /// Resize a sheet/popup window to newly measured content. Wayland and X11

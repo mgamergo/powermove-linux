@@ -281,6 +281,8 @@ pub struct Controller {
     pub(crate) speed_sheet: Option<crate::editing_sheets::SpeedSheet>,
     #[cfg(target_os = "linux")]
     pub(crate) expression_sheet: Option<crate::editing_sheets::ExpressionSheet>,
+    #[cfg(target_os = "linux")]
+    pub(crate) key_prompt: Option<Entity<crate::compile_key_prompt::KeyPrompt>>,
     pub(crate) interpret_opening: bool,
     /// Linux playback's process-wide audio mirror. The mixer uses it for
     /// meters and scoped monitor solo without reaching through engine internals.
@@ -953,7 +955,6 @@ impl pm_shell::integration::Integration for Bridge {
     fn transition_refusal(&self, cx: &App) -> Option<String> {
         self.0.read(cx).transition_refusal().map(str::to_owned)
     }
-    #[cfg(target_os = "macos")]
     fn natural_panel_height(&self, id: &str, cx: &App) -> Option<f32> {
         let controller = self.0.read(cx);
         let view = controller.builtins.views.get(id)?;
@@ -966,17 +967,36 @@ impl pm_shell::integration::Integration for Bridge {
     }
     #[cfg(target_os = "linux")]
     fn shown_panels(&self, shown: &[&str], cx: &mut App) {
-        self.0.update(cx, |v, _| {
+        self.0.update(cx, |v, cx| {
             v.builtins.agent_shown = shown.contains(&"agent");
             if !shown.contains(&"scopes") {
                 crate::scopes_panel::hide_scopes(v);
+            }
+            let timeline = shown.contains(&"timeline");
+            if v.timeline_shown.replace(timeline) != Some(timeline) {
+                cx.spawn(async move |this, cx| {
+                    let _ = this.update(cx, |v, cx| v.update_builtins(cx));
+                })
+                .detach();
             }
         });
     }
 
     #[cfg(target_os = "linux")]
-    fn header(&self, id: &str, _: pm_shell::layout::Rect, _: bool, _: &mut Window, cx: &mut App) -> Option<AnyElement> {
-        (id == "scopes").then(|| self.0.update(cx, crate::scopes_panel::header))
+    fn header(
+        &self,
+        id: &str,
+        bounds: pm_shell::layout::Rect,
+        tabbed: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<AnyElement> {
+        self.0.update(cx, |v, cx| {
+            if id == "scopes" {
+                return Some(crate::scopes_panel::header(v, cx));
+            }
+            v.builtin_header(id, bounds, tabbed, window, cx)
+        })
     }
 
     #[cfg(target_os = "linux")]
@@ -1122,14 +1142,38 @@ impl pm_shell::integration::Integration for Bridge {
     fn modal(&self, _window: &mut Window, cx: &mut App) -> Option<AnyElement> {
         let controller = self.0.read(cx);
         let owner = crate::seams::window::WindowRef::new(self.0.entity_id().as_u64());
-        controller
+        let base = controller
             .compile_sheet_host
             .borrow()
-            .modal_element_for(&owner)
+            .modal_element_for(&owner);
+        let prompt = controller.key_prompt.clone();
+        match (base, prompt) {
+            (Some(base), Some(prompt)) => Some(
+                div()
+                    .id("linux-modal-stack")
+                    .absolute()
+                    .inset_0()
+                    .child(base)
+                    .child(div().absolute().inset_0().child(prompt))
+                    .into_any_element(),
+            ),
+            (None, Some(prompt)) => Some(
+                div()
+                    .id("linux-key-prompt-slot")
+                    .absolute()
+                    .inset_0()
+                    .child(prompt)
+                    .into_any_element(),
+            ),
+            (base, None) => base,
+        }
     }
     #[cfg(target_os = "linux")]
     fn modal_active(&self, cx: &App) -> bool {
         let controller = self.0.read(cx);
+        if controller.agent_menu_active() || controller.key_prompt.is_some() {
+            return true;
+        }
         let owner = crate::seams::window::WindowRef::new(self.0.entity_id().as_u64());
         controller
             .compile_sheet_host
@@ -1138,7 +1182,12 @@ impl pm_shell::integration::Integration for Bridge {
     }
     #[cfg(target_os = "linux")]
     fn modal_key(&self, event: &KeyDownEvent, window: &mut Window, cx: &mut App) -> bool {
-        self.0.update(cx, |v, cx| v.embedded_sheet_key(event, window, cx))
+        if let Some(prompt) = self.0.read(cx).key_prompt.clone() {
+            return prompt.update(cx, |p, cx| p.handle_key(event, window, cx));
+        }
+        self.0.update(cx, |v, cx| {
+            v.agent_menu_key(event, window, cx) || v.embedded_sheet_key(event, window, cx)
+        })
     }
     #[cfg(target_os = "linux")]
     fn home(&self, w: &mut Window, cx: &mut App) -> Option<AnyElement> {
@@ -1148,7 +1197,22 @@ impl pm_shell::integration::Integration for Bridge {
     }
     #[cfg(target_os = "linux")]
     fn workspace_overlay(&self, cx: &mut App) -> Option<AnyElement> {
-        self.0.update(cx, |v, cx| v.project_preview_element(cx))
+        self.0.update(cx, |v, cx| {
+            let preview = v.project_preview_element(cx);
+            let menu = v.agent_menu_overlay();
+            match (preview, menu) {
+                (None, None) => None,
+                (Some(a), None) | (None, Some(a)) => Some(a),
+                (Some(a), Some(b)) => Some(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .child(a)
+                        .child(b)
+                        .into_any_element(),
+                ),
+            }
+        })
     }
 
     #[cfg(target_os = "linux")]
@@ -1551,7 +1615,15 @@ impl pm_shell::integration::Integration for Bridge {
         self.0.read(cx).session.as_ref().map(|s| s.project.clone())
     }
     fn status(&self, cx: &App) -> String {
-        self.0.read(cx).status_text()
+        let status = self.0.read(cx).status_text();
+        #[cfg(target_os = "linux")]
+        {
+            pm_shell::strings::linux_copy(&status).into_owned()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            status
+        }
     }
     #[cfg(target_os = "macos")]
     fn status_trailing(&self, cx: &App) -> String {
@@ -1571,16 +1643,18 @@ impl pm_shell::integration::Integration for Bridge {
     #[cfg(target_os = "linux")]
     fn status_trailing(&self, cx: &App) -> String {
         let c = self.0.read(cx);
-        if c.published.is_none() {
+        let Some(p) = c.published.as_ref() else {
             return String::new();
-        }
+        };
         let presented = c.viewer.as_ref().map_or(0, |v| v.status().presented);
         let playback =
             c.frame_facts
                 .playback_state(c.playing(), presented, std::time::Instant::now());
+        let dimensions = published_frame(p).map_or(c.dimensions, |(dimensions, _)| dimensions);
+        let rate = published_rate(p);
         format!(
             "{playback} · {}",
-            panels::format_facts(c.dimensions, c.rate.to_f64())
+            panels::format_facts(dimensions, rate.to_f64())
         )
     }
     fn status_alert(&self, cx: &App) -> String {
@@ -2276,6 +2350,11 @@ impl Controller {
     ) -> Self {
         crate::diag::EDITORS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let initial_skimming = initial_skimming(&profile);
+        #[cfg(target_os = "linux")]
+        if let Some(on) = crate::interface_motion::load_linux(&profile) {
+            pm_shell::set_reduce_interface_motion(on);
+            crate::interface_motion::follow(cx);
+        }
         let pro_media = Arc::new(crate::pro_media::ProMedia::new(
             profile.clone(),
             crate::media::objects_dir(&profile),
@@ -2531,6 +2610,8 @@ impl Controller {
             speed_sheet: None,
             #[cfg(target_os = "linux")]
             expression_sheet: None,
+            #[cfg(target_os = "linux")]
+            key_prompt: None,
             interpret_opening: false,
             #[cfg(target_os = "linux")]
             linux_audio,
@@ -3256,7 +3337,16 @@ impl Controller {
         if render_changed {
             crate::raster_overrides::published(&self.engine, &p);
         }
-        if render_changed
+        #[cfg(target_os = "linux")]
+        let publish_viewer = render_changed
+            || self.viewer.as_ref().is_some_and(|viewer| {
+                viewer.published_revision().is_none_or(|(doc, revision)| {
+                    doc != p.snapshot.doc_id || revision < p.snapshot.revision
+                })
+            });
+        #[cfg(not(target_os = "linux"))]
+        let publish_viewer = render_changed;
+        if publish_viewer
             && let Some(viewer) = &self.viewer
             // A drag's newer step may have reached it already (`feed_drag`).
             && viewer
@@ -7210,11 +7300,20 @@ impl Controller {
                 }
                 let paused = self.mcp.toggle_pause(&session.project);
                 self.message = if paused {
-                    "Agent paused · ⇧⌘. to resume"
+                    #[cfg(target_os = "linux")]
+                    {
+                        format!(
+                            "Agent paused · {} to resume",
+                            pm_shell::menu::linux_shortcut("cmd+shift+.")
+                        )
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        "Agent paused · ⇧⌘. to resume".into()
+                    }
                 } else {
-                    "Agent resumed"
-                }
-                .into();
+                    "Agent resumed".into()
+                };
                 // A paused run sends nothing new: the toolbar pill reads the
                 // pause now, not at the run's next event.
                 self.drain_builtins(cx);
@@ -7968,18 +8067,10 @@ impl Controller {
             if let Some(p) = &self.published {
                 self.path = p.path.clone();
                 self.rate = published_rate(p);
-                self.dimensions = composition_size(
-                    p.snapshot
-                        .root()
-                        .and_then(|r| r.get("w"))
-                        .and_then(pm_model::Node::as_f64)
-                        .unwrap_or(1920.),
-                    p.snapshot
-                        .root()
-                        .and_then(|r| r.get("h"))
-                        .and_then(pm_model::Node::as_f64)
-                        .unwrap_or(1080.),
-                );
+                if let Some((dimensions, background)) = published_frame(p) {
+                    self.dimensions = dimensions;
+                    self.background = background;
+                }
                 self.message = if p.dirty {
                     "Edited".into()
                 } else {
@@ -8169,7 +8260,7 @@ impl Controller {
         cx.spawn(async move |this, cx| {
             let result = answer.await;
             let _ = this.update(cx, |controller, cx| {
-                controller.refresh_compile_publication();
+                controller.refresh(cx);
                 let succeeded = match result {
                     Some(Ok(ack)) => match ack.reply {
                         Reply::Throw(error) => {
@@ -8988,6 +9079,38 @@ impl Controller {
                 self.toggle_skimming(cx);
                 return true;
             }
+            "skimmingOn" => {
+                self.set_skimming(true, cx);
+                return true;
+            }
+            "skimmingOff" => {
+                self.set_skimming(false, cx);
+                return true;
+            }
+            "reduceMotionOn" => {
+                crate::interface_motion::save_linux(&self.profile, true);
+                crate::interface_motion::set(true, cx);
+                return true;
+            }
+            "reduceMotionOff" => {
+                crate::interface_motion::save_linux(&self.profile, false);
+                crate::interface_motion::set(false, cx);
+                return true;
+            }
+            "agentClientsCopy" => {
+                self.compile_copy_agent_client_setup(cx);
+                return true;
+            }
+            name if name.strip_prefix("agentClientAdd.").is_some() => {
+                let id = name.strip_prefix("agentClientAdd.").unwrap_or_default().to_owned();
+                self.compile_agent_client_request(id, true, window, cx);
+                return true;
+            }
+            name if name.strip_prefix("agentClientRemove.").is_some() => {
+                let id = name.strip_prefix("agentClientRemove.").unwrap_or_default().to_owned();
+                self.compile_agent_client_request(id, false, window, cx);
+                return true;
+            }
             "toggleAudioSkimming" => {
                 self.toggle_audio_skimming(cx);
                 return true;
@@ -9142,7 +9265,19 @@ impl Controller {
             .or(self.builtins.application_runtime.as_ref())
             .and_then(|runtime| runtime.agent_accounts());
         if let Some(accounts) = accounts {
-            crate::compile_key_prompt::open(kind, accounts, window, cx);
+            let return_focus = self.builtins.settings_sheet_focus.clone();
+            let prompt = crate::compile_key_prompt::open_embedded(
+                kind,
+                accounts,
+                cx.weak_entity(),
+                return_focus,
+                window,
+                cx,
+            );
+            self.key_prompt = Some(prompt);
+            self.compile_sheet_host.borrow().notify(cx);
+            window.refresh();
+            cx.notify();
         } else {
             self.message = "Agent accounts are unavailable.".into();
             cx.notify();

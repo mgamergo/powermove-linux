@@ -444,44 +444,197 @@ impl Render for ErrorLogWindow {
                     .into_any_element(),
             );
         }
-        let mut body = div()
-            .id("error-log")
-            .debug_selector(|| "error-log".into())
-            .size_full()
-            .flex()
-            .flex_col()
-            .overflow_y_scroll();
-        if log.entries.is_empty() {
-            body = body.items_center().justify_center().child(kit.empty_state(
-                "checkmark.seal",
-                LOG_EMPTY_TITLE,
-                LOG_EMPTY_LINE,
-            ));
-        }
-        for entry in log.entries.iter().rev() {
-            body = body.child(
-                div().flex().gap(px(t.space.md)).py(px(t.space.md)).child(
+        #[cfg(target_os = "linux")]
+        {
+            let hover = t.colors.hover;
+            let count = log.entries.len();
+            let mut rows = Vec::new();
+            for (idx, entry) in log.entries.iter().rev().enumerate() {
+                if idx > 0 {
+                    rows.push(
+                        div()
+                            .h(px(t.metrics.border))
+                            .mx(px(t.space.lg))
+                            .bg(rgb(t.colors.hairline))
+                            .into_any_element(),
+                    );
+                }
+                rows.push(
                     div()
-                        .flex_1()
-                        .min_w_0()
+                        .id(SharedString::from(format!("error-row-{idx}")))
                         .flex()
-                        .flex_col()
-                        .gap(px(t.space.xs))
+                        .items_start()
+                        .gap(px(t.space.md))
+                        .px(px(t.space.lg))
+                        .py(px(t.space.md))
+                        .hover_style(move |s| s.bg(rgb(hover)))
                         .child(
-                            div()
-                                .text_role(&t, pm_design::Text::Body)
-                                .child(entry.message.clone()),
+                            div().pt(px(t.space.hair)).child(kit.symbol(
+                                "exclamationmark.triangle.fill",
+                                t.metrics.symbol_panel,
+                                pm_shell::symbol::Weight::Regular,
+                                t.colors.warning,
+                            )),
                         )
                         .child(
                             div()
-                                .text_role(&t, pm_design::Text::Caption)
-                                .text_color(rgb(t.colors.muted))
-                                .child(format!("{} · {}", entry.source, age(entry.at))),
-                        ),
-                ),
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(t.space.xs))
+                                .child(
+                                    div()
+                                        .text_role(&t, pm_design::Text::Reading)
+                                        .text_color(rgb(t.colors.text))
+                                        .child(entry.message.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_role(&t, pm_design::Text::Caption)
+                                        .text_color(rgb(t.colors.muted))
+                                        .child(format!("{} · {}", entry.source, age(entry.at))),
+                                ),
+                        )
+                        .into_any_element(),
+                );
+            }
+            footer.push(
+                kit.button("close-log", "Close", Button::Neutral, None, None)
+                    .on_click(|_, window, _| window.remove_window())
+                    .into_any_element(),
             );
+            let body = div()
+                .id("error-log")
+                .debug_selector(|| "error-log".into())
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .overflow_y_scroll()
+                .px(px(t.space.xl))
+                .when(rows.is_empty(), |d| {
+                    d.items_center().justify_center().child(kit.empty_state(
+                        "checkmark.shield",
+                        LOG_EMPTY_TITLE,
+                        LOG_EMPTY_LINE,
+                    ))
+                })
+                .when(!rows.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_none()
+                            .rounded(px(t.radius.lg))
+                            .bg(rgb(t.colors.fill))
+                            .border_1()
+                            .border_color(rgb(t.colors.hairline))
+                            .overflow_hidden()
+                            .children(rows),
+                    )
+                });
+            let header = div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_between()
+                .gap(px(t.space.md))
+                .px(px(t.space.xl))
+                .pt(px(t.space.xl))
+                .pb(px(t.space.lg))
+                .child(
+                    div()
+                        .flex()
+                        .items_baseline()
+                        .gap(px(t.space.md))
+                        .child(
+                            div()
+                                .text_role(&t, pm_design::Text::Heading)
+                                .text_color(rgb(t.colors.text))
+                                .child(LOG_TITLE),
+                        )
+                        .when(count > 0, |d| {
+                            d.child(
+                                div()
+                                    .text_role(&t, pm_design::Text::Caption)
+                                    .text_color(rgb(t.colors.muted))
+                                    .font_features(pm_shell::kit::tabular())
+                                    .child(format!(
+                                        "{count} {}",
+                                        if count == 1 { "entry" } else { "entries" }
+                                    )),
+                            )
+                        }),
+                )
+                .child(
+                    kit.icon_button("error-log-close-top", "xmark", "Close", false)
+                        .on_click(|_, window, _| window.remove_window()),
+                );
+            let footer_bar = div()
+                .flex()
+                .flex_none()
+                .justify_end()
+                .items_center()
+                .gap(px(t.space.md))
+                .px(px(t.space.xl))
+                .py(px(t.space.lg))
+                .border_t_1()
+                .border_color(rgb(t.colors.hairline))
+                .children(footer);
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .bg(rgb(t.colors.panel))
+                .text_color(rgb(t.colors.text))
+                .text_role(&t, pm_design::Text::Body)
+                .font_family(pm_design::TEXT_FONT)
+                .child(header)
+                .child(body)
+                .child(footer_bar)
         }
-        kit.utility_window(LOG_TITLE, body.into_any_element(), footer)
+        #[cfg(not(target_os = "linux"))]
+        {
+            let mut body = div()
+                .id("error-log")
+                .debug_selector(|| "error-log".into())
+                .size_full()
+                .flex()
+                .flex_col()
+                .overflow_y_scroll();
+            if log.entries.is_empty() {
+                body = body.items_center().justify_center().child(kit.empty_state(
+                    "checkmark.seal",
+                    LOG_EMPTY_TITLE,
+                    LOG_EMPTY_LINE,
+                ));
+            }
+            for entry in log.entries.iter().rev() {
+                body = body.child(
+                    div().flex().gap(px(t.space.md)).py(px(t.space.md)).child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(t.space.xs))
+                            .child(
+                                div()
+                                    .text_role(&t, pm_design::Text::Body)
+                                    .child(entry.message.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_role(&t, pm_design::Text::Caption)
+                                    .text_color(rgb(t.colors.muted))
+                                    .child(format!("{} · {}", entry.source, age(entry.at))),
+                            ),
+                    ),
+                );
+            }
+            kit.utility_window(LOG_TITLE, body.into_any_element(), footer)
+        }
     }
 }
 
@@ -495,19 +648,34 @@ pub fn open(log: Shared, cx: &mut App) {
         return;
     }
     let t = tokens();
-    let _ = cx.open_window(
-        WindowOptions::new()
-            .titlebar(Some(TitlebarOptions {
-                title: Some(LOG_TITLE.into()),
-                appears_transparent: true,
-                ..Default::default()
-            }))
-            .window_bounds(Some(WindowBounds::Windowed(Bounds::new(
-                point(px(t.metrics.toolbar), px(t.metrics.toolbar)),
-                size(px(t.metrics.settings_width), px(t.metrics.settings_height)),
-            )))),
-        |_, cx| cx.new(|_| ErrorLogWindow(log, Motion::default())),
-    );
+    #[cfg(target_os = "linux")]
+    let options = WindowOptions {
+        titlebar: Some(TitlebarOptions {
+            title: Some(LOG_TITLE.into()),
+            appears_transparent: true,
+            ..Default::default()
+        }),
+        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+            point(px(t.metrics.toolbar), px(t.metrics.toolbar)),
+            size(px(t.metrics.settings_width), px(t.metrics.settings_height)),
+        ))),
+        app_id: Some(pm_shell::linux::APP_ID.into()),
+        ..Default::default()
+    };
+    #[cfg(not(target_os = "linux"))]
+    let options = WindowOptions::new()
+        .titlebar(Some(TitlebarOptions {
+            title: Some(LOG_TITLE.into()),
+            appears_transparent: true,
+            ..Default::default()
+        }))
+        .window_bounds(Some(WindowBounds::Windowed(Bounds::new(
+            point(px(t.metrics.toolbar), px(t.metrics.toolbar)),
+            size(px(t.metrics.settings_width), px(t.metrics.settings_height)),
+        ))));
+    let _ = cx.open_window(options, |_, cx| {
+        cx.new(|_| ErrorLogWindow(log, Motion::default()))
+    });
 }
 #[cfg(test)]
 mod tests {

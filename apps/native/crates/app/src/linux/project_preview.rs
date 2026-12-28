@@ -5,7 +5,10 @@ use crate::{
     session::Controller,
 };
 use gpui::{prelude::*, *};
+use pm_design::{Elevation, Text};
 use pm_panel_media::Stamp;
+use pm_shell::kit::{Recipes, ink};
+use pm_shell::symbol::{Weight, rasterize};
 use std::{
     cell::Cell,
     rc::Rc,
@@ -190,10 +193,12 @@ impl Controller {
                 div()
                     .id("project-preview-seek")
                     .relative()
-                    .h(px(10.))
+                    .h(px(6.))
                     .w_full()
+                    .rounded_full()
+                    .overflow_hidden()
                     .cursor_pointer()
-                    .bg(rgb(tokens.colors.window))
+                    .bg(ink(tokens.colors.text, 0.14))
                     .child(
                         canvas(move |rect, _, _| drawn.set(rect), |_, _, _, _| {})
                             .absolute()
@@ -204,7 +209,8 @@ impl Controller {
                         div()
                             .h_full()
                             .w(relative((preview.seconds / duration) as f32))
-                            .bg(rgb(tokens.colors.muted)),
+                            .rounded_full()
+                            .bg(rgb(tokens.colors.accent)),
                     )
                     .on_mouse_down(
                         MouseButton::Left,
@@ -223,12 +229,25 @@ impl Controller {
         } else {
             String::new()
         };
+        let close_glyph = rasterize(
+            "xmark",
+            tokens.metrics.symbol_inline,
+            Weight::Medium,
+            tokens.colors.secondary,
+            2.,
+        );
         let close = div()
             .id("project-preview-close")
-            .px(px(tokens.space.sm))
-            .py(px(tokens.space.xs))
+            .role(Role::Button)
+            .aria_label("Close Preview")
+            .size(px(tokens.metrics.hit))
+            .rounded(px(tokens.radius.sm))
+            .flex()
+            .items_center()
+            .justify_center()
             .cursor_pointer()
-            .child("×")
+            .hover_style(|s| s.bg(ink(tokens.colors.text, tokens.translucency.hover)))
+            .children(close_glyph.map(|g| img(ImageSource::Render(g)).size(px(tokens.metrics.symbol_inline))))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|v, _, _, cx| {
@@ -236,6 +255,8 @@ impl Controller {
                     cx.stop_propagation();
                 }),
             );
+        let outer_radius = tokens.radius.xl;
+        let pad = tokens.space.lg;
         Some(
             div()
                 .id("project-preview")
@@ -244,25 +265,26 @@ impl Controller {
                 .bottom(px(56.))
                 .w(px(460.))
                 .max_w_full()
-                .p(px(tokens.space.md))
-                .rounded(px(tokens.radius.lg))
+                .p(px(pad))
+                .corner(tokens, outer_radius)
                 .bg(rgb(tokens.colors.floating))
-                .border_1()
-                .border_color(rgb(tokens.colors.hairline))
+                .elevated(tokens, Elevation::Menu)
                 .flex()
                 .flex_col()
-                .gap(px(tokens.space.sm))
+                .gap(px(tokens.space.md))
                 .occlude()
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .justify_between()
+                        .gap(px(tokens.space.md))
                         .child(
                             div()
+                                .min_w_0()
                                 .truncate()
-                                .text_size(px(tokens.typography.body))
-                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_role(tokens, Text::Title)
+                                .text_color(rgb(tokens.colors.text))
                                 .child(preview.name.clone()),
                         )
                         .child(close),
@@ -273,14 +295,14 @@ impl Controller {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .rounded(px(tokens.radius.nested(tokens.radius.lg, tokens.space.md)))
+                        .rounded(px(tokens.radius.nested(outer_radius, pad)))
                         .overflow_hidden()
-                        .bg(rgb(tokens.colors.window))
+                        .bg(rgb(tokens.colors.viewer))
                         .children(image)
                         .when(preview.picture.is_none(), |d| {
                             d.child(
                                 div()
-                                    .text_size(px(tokens.typography.minimum))
+                                    .text_role(tokens, Text::Caption)
                                     .text_color(rgb(tokens.colors.muted))
                                     .child(missing),
                             )
@@ -289,7 +311,7 @@ impl Controller {
                 .children(seek)
                 .child(
                     div()
-                        .text_size(px(tokens.typography.minimum))
+                        .text_role(tokens, Text::Caption)
                         .text_color(rgb(tokens.colors.muted))
                         .child(format!(
                             "{} · item {} of {}{time}",

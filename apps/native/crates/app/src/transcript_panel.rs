@@ -7,7 +7,10 @@
 //! (made on import and cached with the media), read off the main thread.
 use crate::session::Controller;
 use gpui::{prelude::*, *};
-use pm_shell::text::{TextEvent, TextField, TextKind};
+#[cfg(target_os = "linux")]
+use pm_shell::text_input::{TextEvent, TextInputKind, TextInputView as SearchField};
+#[cfg(not(target_os = "linux"))]
+use pm_shell::text::{TextEvent, TextField as SearchField, TextKind};
 use pm_transcribe::pipeline::Word;
 use serde_json::{Value, json};
 use std::{
@@ -83,7 +86,7 @@ pub struct State {
     /// Selected words (indices into the rows), first and last.
     anchor: Option<usize>,
     selection: Option<(usize, usize)>,
-    search: Option<(Entity<TextField>, Subscription)>,
+    search: Option<(Entity<SearchField>, Subscription)>,
     query: String,
     status: String,
 }
@@ -563,10 +566,33 @@ fn render(
         .search
         .get_or_insert_with(|| {
             let field = cx.new(|cx| {
-                let mut f = TextField::new(TextKind::Primary, "Search transcript", "", t.clone(), window, cx);
-                f.set_placeholder("Search transcript");
-                f.set_bare(true);
-                f
+                #[cfg(target_os = "linux")]
+                {
+                    let mut f = SearchField::with_kind(
+                        TextInputKind::DenseText,
+                        "Search transcript",
+                        String::new(),
+                        t.clone(),
+                        cx,
+                    );
+                    f.set_placeholder("Search transcript");
+                    f.set_fill(false);
+                    f
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let mut f = SearchField::new(
+                        TextKind::Primary,
+                        "Search transcript",
+                        "",
+                        t.clone(),
+                        window,
+                        cx,
+                    );
+                    f.set_placeholder("Search transcript");
+                    f.set_bare(true);
+                    f
+                }
             });
             let events = cx.subscribe(&field, |v, _, event: &TextEvent, cx| match event {
                 TextEvent::Changed(q) | TextEvent::Committed(q) => {
@@ -669,52 +695,106 @@ fn render(
         );
     }
     let empty = if rows.is_empty() {
-        Some(if let Err(message) = sources {
-            message.to_owned()
-        } else if loading {
-            "Reading the clips’ speech…".to_owned()
-        } else if let Some(e) = failed {
-            e
-        } else {
-            "No speech in this composition’s clips.".to_owned()
-        })
+        Some((
+            "textformat",
+            "No Transcript",
+            if let Err(message) = sources {
+                message.to_owned()
+            } else if loading {
+                "Reading the clips’ speech…".to_owned()
+            } else if let Some(e) = failed {
+                e
+            } else {
+                "No speech in this composition’s clips.".to_owned()
+            },
+            !loading && sources.is_ok(),
+            false,
+        ))
     } else if shown == 0 {
-        Some("No words match.".to_owned())
+        Some((
+            "magnifyingglass",
+            "No Matching Words",
+            "No words match your search.".to_owned(),
+            false,
+            true,
+        ))
     } else {
         None
     };
-    if let Some(message) = empty {
-        list = list.child(div().text_color(rgb(c.muted)).child(message));
-    }
+    let hover = c.hover;
     let has_selection = selection.is_some();
     // A struck word selected alone: its cut, heard and put back from here.
     let open_cut = selection
         .filter(|(a, b)| a == b)
         .and_then(|(a, _)| rows.get(a))
         .and_then(|w| w.cut.clone());
-    let button = |id: &'static str, label: &'static str| {
+    let button = |id: &'static str, label: &'static str, enabled: bool| {
         div()
             .id(id)
             .role(Role::Button)
             .aria_label(label)
+            .aria_disabled(!enabled)
             .flex_none()
             .h(px(m.control))
-            .px(px(m.inset))
+            .px(px(t.space.lg))
             .flex()
             .items_center()
+            .justify_center()
+            .whitespace_nowrap()
             .rounded(px(m.control_radius))
-            .bg(rgb(c.field))
-            .when(has_selection, |d| d.hover_style(|s| s.bg(rgb(c.hover))))
-            .text_size(px(ty.reading))
-            .text_color(rgb(if has_selection { c.text } else { c.muted }))
+            .bg(rgb(if enabled { c.raised } else { c.fill }))
+            .border_1()
+            .border_color(rgb(if enabled { c.separator } else { c.hairline }))
+            .when(enabled, |d| {
+                d.cursor_pointer().hover_style(move |s| s.bg(rgb(hover)))
+            })
+            .when(!enabled, |d| d.opacity(0.55))
+            .text_size(px(ty.label))
+            .font_weight(FontWeight(ty.medium_weight))
+            .text_color(rgb(if enabled { c.text } else { c.muted }))
             .child(label)
     };
+    let show_footer = empty.is_none();
+    if let Some((icon, title, message, offer_import, offer_clear)) = empty {
+        list = list
+            .items_center()
+            .justify_center()
+            .child(
+                pm_shell::kit::empty_state(&t, icon, title, &message)
+                    .w_full()
+                    .justify_center()
+                    .p(px(m.inset))
+                    .when(offer_import, |d| {
+                        d.child(
+                            button("transcript-import", "Import Media…", true)
+                                .mt(px(t.space.sm))
+                                .on_click(cx.listener(|v, _, _, _| {
+                                    v.host.borrow().send_command("import", vec![]);
+                                })),
+                        )
+                    })
+                    .when(offer_clear, |d| {
+                        d.child(
+                            button("transcript-clear-search", "Clear Search", true)
+                                .mt(px(t.space.sm))
+                                .on_click(cx.listener(|v, _, _, cx| {
+                                    v.transcript.query.clear();
+                                    if let Some((f, _)) = &v.transcript.search {
+                                        f.update(cx, |f, cx| f.set_value("", cx));
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            );
+    }
     let mut footer = div()
         .flex()
         .items_center()
-        .gap(px(m.gap))
+        .gap(px(t.space.md))
         .px(px(m.inset))
-        .pb(px(m.gap));
+        .pb(px(m.inset))
+        .pt(px(t.space.sm));
     footer = match open_cut {
         Some(cut) => {
             let play = |side: &'static str, cut: String| {
@@ -724,18 +804,18 @@ fn render(
             };
             let restore = cut.clone();
             footer
-                .child(button("transcript-before", "Before").on_click(cx.listener(play("before", cut.clone()))))
-                .child(button("transcript-after", "After").on_click(cx.listener(play("after", cut))))
-                .child(button("transcript-restore", "Restore").on_click(cx.listener(move |v, _, _, cx| {
+                .child(button("transcript-before", "Before", has_selection).on_click(cx.listener(play("before", cut.clone()))))
+                .child(button("transcript-after", "After", has_selection).on_click(cx.listener(play("after", cut))))
+                .child(button("transcript-restore", "Restore", has_selection).on_click(cx.listener(move |v, _, _, cx| {
                     v.cut_action(&json!({"type":"cutRestore","id":restore}), cx);
                     v.transcript.selection = None;
                     v.transcript.anchor = None;
                 })))
         }
         None => footer
-            .child(button("transcript-cut", "Cut").on_click(cx.listener(|v, _, _, cx| v.transcript_cut(cx))))
+            .child(button("transcript-cut", "Cut", has_selection).on_click(cx.listener(|v, _, _, cx| v.transcript_cut(cx))))
             .child(
-                button("transcript-ask", "Change…")
+                button("transcript-ask", "Change…", has_selection)
                     .on_click(cx.listener(|v, _, window, cx| v.transcript_ask(window, cx))),
             ),
     };
@@ -755,7 +835,7 @@ fn render(
         .w_full()
         .h(px(height))
         .child(
-            div().mx(px(m.inset)).mt(px(m.gap)).child(
+            div().mx(px(m.inset)).mt(px(m.inset)).child(
                 div()
                     .flex()
                     .items_center()
@@ -763,7 +843,9 @@ fn render(
                     .h(px(m.control))
                     .px(px(t.space.md))
                     .rounded(px(m.control_radius))
-                    .bg(pm_shell::kit::ink(c.text, t.translucency.hover))
+                    .bg(rgb(c.field))
+                    .border_1()
+                    .border_color(rgb(c.hairline))
                     .child(pm_shell::symbol::symbol(
                         "magnifyingglass",
                         m.symbol_inline,
@@ -771,11 +853,11 @@ fn render(
                         c.muted,
                         window,
                     ))
-                    .child(div().flex_1().min_w(px(0.)).child(search)),
+                    .child(div().flex_1().min_w(px(0.)).h_full().child(search)),
             ),
         )
         .child(list)
-        .child(footer)
+        .when(show_footer, |d| d.child(footer))
         .into_any_element()
 }
 

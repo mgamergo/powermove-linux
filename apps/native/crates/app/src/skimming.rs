@@ -124,6 +124,8 @@ impl Controller {
         save(self.profile.clone(), self.skimming.on, self.skimming.audio);
         self.apply_skimming(cx);
         self.update_builtins(cx);
+        #[cfg(target_os = "linux")]
+        self.update_application_builtins(cx);
     }
     pub fn toggle_audio_skimming(&mut self, cx: &mut Context<Self>) {
         self.skimming.audio = !self.skimming.audio;

@@ -10,7 +10,7 @@ pub use crate::control::{ControlSpec, Kind};
 use crate::control_gpui::{ControlHandle, GpuiControl};
 use gpui::{prelude::*, *};
 use serde_json::Value;
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::{Cell, RefCell}, rc::Rc};
 
 #[derive(Clone, Copy, PartialEq)]
 pub struct BuildSnapshot {
@@ -51,8 +51,10 @@ pub struct NativeControl {
     rows: Option<RowSource>,
     display: Option<String>,
     placeholder: RefCell<Option<String>>,
+    focus_pending: Cell<bool>,
     host_revision: Option<u64>,
-    host_value: Option<String>,
+    pending_host_value: Option<String>,
+    search_value: Option<Value>,
     kind: Kind,
     menu_open: bool,
     popup_width: Option<f32>,
@@ -71,6 +73,7 @@ impl NativeControl {
         cx: &mut Context<Self>,
     ) -> Self {
         let kind = spec.kind;
+        let search_value = matches!(kind, Kind::Search | Kind::Text).then(|| spec.value.clone());
         let handle = ControlHandle::new(spec, tokens);
         let (width, height) = handle.core.measure(tokens);
         let inner = cx.new(|cx| GpuiControl::new(handle, cx));
@@ -87,8 +90,10 @@ impl NativeControl {
             rows: None,
             display: None,
             placeholder: RefCell::new(None),
+            focus_pending: Cell::new(false),
             host_revision: None,
-            host_value: None,
+            pending_host_value: None,
+            search_value,
             kind,
             menu_open: false,
             popup_width: None,
@@ -124,7 +129,7 @@ impl NativeControl {
     }
 
     pub fn width(&self) -> f32 {
-        self.width
+        self.popup_width.unwrap_or(self.width)
     }
 
     pub fn height(&self) -> f32 {
@@ -132,9 +137,7 @@ impl NativeControl {
     }
 
     pub fn focus(&self) {
-        // Focusing needs the window. v4 focus paths render before they focus;
-        // on Linux keyboard focus remains with the GPUI focus handle inside
-        // the child control, so this contract method is intentionally inert.
+        self.focus_pending.set(true);
     }
 
     pub fn set_tab_index(&mut self, index: isize) {
@@ -142,9 +145,9 @@ impl NativeControl {
     }
 
     pub fn host_text(&mut self, text: &str, revision: u64) {
-        if revision >= self.host_revision.unwrap_or(0) {
+        if self.host_revision.is_none_or(|prev| revision > prev) {
             self.host_revision = Some(revision);
-            self.host_value = Some(text.to_owned());
+            self.pending_host_value = Some(text.to_owned());
         }
     }
 
@@ -184,11 +187,13 @@ impl NativeControl {
     }
 
     pub fn display(&mut self, title: Option<&str>) {
-        self.display = title.map(str::to_owned);
+        self.display = title.map(compact_percent);
     }
 
     pub fn fill_rows(&mut self, source: Option<RowSource>) {
-        self.rows = source;
+        self.rows = source.map(|source| {
+            Rc::new(move || compact_option_percents(source())) as RowSource
+        });
     }
 
     pub fn is_popup(&self) -> bool {
@@ -219,14 +224,48 @@ impl NativeControl {
             .as_ref()
             .map(|source| source())
             .filter(|rows| !rows.is_empty())
-            .unwrap_or_else(|| options.to_vec());
-        let value = self
-            .host_value
-            .as_ref()
-            .map(|text| Value::String(text.clone()))
-            .unwrap_or_else(|| value.clone());
+            .unwrap_or_else(|| {
+                if self.is_popup() {
+                    compact_option_percents(options.to_vec())
+                } else {
+                    options.to_vec()
+                }
+            });
+        let host_override = self.pending_host_value.take();
+        let update_value = if let Some(text) = host_override {
+            let v = Value::String(text);
+            if matches!(self.kind, Kind::Search | Kind::Text) {
+                self.search_value = Some(v.clone());
+            }
+            Some(v)
+        } else if matches!(self.kind, Kind::Search | Kind::Text) {
+            let editing = self.inner.read(cx).is_editing_text(cx);
+            let host_clear = self.kind == Kind::Search
+                && value.as_str() == Some("")
+                && self.inner.read(cx).spec().value.as_str() != Some("");
+            let unchanged = self.search_value.as_ref() == Some(value);
+            if (!unchanged && !editing) || host_clear {
+                self.search_value = Some(value.clone());
+                Some(value.clone())
+            } else {
+                None
+            }
+        } else {
+            Some(value.clone())
+        };
+        let display = self.display.clone();
+        let row_source = self.rows.clone();
+        let popup_width = self.popup_width;
+        let popup_minimum = self.popup_minimum;
+        let tab_index = self.tab_index;
         self.inner.update(cx, |control, cx| {
-            control.set_value(value, rows, cx);
+            control.set_display(display);
+            control.set_row_source(row_source);
+            control.set_popup_width(popup_width, popup_minimum);
+            control.set_tab_index(tab_index, cx);
+            if let Some(value) = update_value {
+                control.set_value(value, rows, cx);
+            }
             control.set_enabled(!disabled, cx);
         });
         let (width, height) = self.inner.read(cx).measure();
@@ -237,20 +276,45 @@ impl NativeControl {
 }
 
 impl Render for NativeControl {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.pending_style.is_some() || self.pending_look.is_some() {
-            self.inner.update(cx, |control, cx| {
-                control.apply_theme(self.pending_style.take().map(|s| *s), self.pending_look.take(), cx);
-            });
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let fill_width = self.fill || self.stretch;
+        let display = self.display.clone();
+        let row_source = self.rows.clone();
+        let popup_width = self.popup_width;
+        let popup_minimum = self.popup_minimum;
+        let placeholder = self.placeholder.borrow_mut().take();
+        let pending_style = self.pending_style.take().map(|s| *s);
+        let pending_look = self.pending_look.take();
+        let host_value = self.pending_host_value.take();
+        if let Some(text) = &host_value
+            && matches!(self.kind, Kind::Search | Kind::Text)
+        {
+            self.search_value = Some(Value::String(text.clone()));
         }
-        if let Some(placeholder) = self.placeholder.borrow_mut().take() {
-            self.inner.update(cx, |control, cx| {
+        let focus_now = self.focus_pending.replace(false);
+        let tab_index = self.tab_index;
+        self.inner.update(cx, |control, cx| {
+            control.set_fill_width(fill_width);
+            control.set_display(display);
+            control.set_row_source(row_source);
+            control.set_popup_width(popup_width, popup_minimum);
+            control.set_tab_index(tab_index, cx);
+            if pending_style.is_some() || pending_look.is_some() {
+                control.apply_theme(pending_style, pending_look, cx);
+            }
+            if let Some(placeholder) = placeholder {
                 control.set_label(&placeholder, cx);
-            });
-        }
+            }
+            if let Some(text) = host_value {
+                control.set_text_value(text, cx);
+            }
+            if focus_now {
+                control.focus_input(window, cx);
+            }
+        });
         let (filters, alpha) = reveal_paint(self.build);
         div()
-            .when(self.fill || self.stretch, |div| div.w_full())
+            .when(fill_width || self.kind == Kind::Search, |div| div.w_full())
             .filter(filters)
             .opacity(alpha)
             .child(self.inner.clone())
@@ -262,4 +326,37 @@ pub fn occlude_native_overlay(_bounds: Bounds<Pixels>, _window: &Window) {}
 
 pub fn native_occlusion_backdrop() -> AnyElement {
     div().into_any_element()
+}
+
+fn compact_percent(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    let mut prev_digit = false;
+    while let Some(ch) = chars.next() {
+        if ch == ' ' && prev_digit && chars.peek() == Some(&'%') {
+            prev_digit = false;
+            continue;
+        }
+        prev_digit = ch.is_ascii_digit();
+        out.push(ch);
+    }
+    out
+}
+
+fn compact_option_percents(mut rows: Vec<Value>) -> Vec<Value> {
+    for row in &mut rows {
+        if let Some(obj) = row.as_object_mut() {
+            if let Some(label) = obj.get("label").and_then(Value::as_str)
+                && label.contains(" %")
+            {
+                let compacted = compact_percent(label);
+                obj.insert("label".into(), Value::String(compacted));
+            }
+            if let Some(Value::Array(items)) = obj.get_mut("items") {
+                let taken = std::mem::take(items);
+                *items = compact_option_percents(taken);
+            }
+        }
+    }
+    rows
 }

@@ -6,9 +6,17 @@ use crate::seams::alert::{Alert, AlertHandle, AlertHost, AlertOutcome, AlertStyl
 use crate::seams::modal::{ModalContentFactory, ModalHost, ModalId, ModalPlacement};
 use crate::seams::window::WindowRef;
 use gpui::{prelude::*, *};
+use pm_design::{Elevation, Text};
+use pm_shell::kit::{Button as KitButton, Kit, Recipes};
+use pm_shell::motion::Motion;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
+
+fn linux_copy(text: &str) -> String {
+    let text = pm_shell::strings::linux_copy(text);
+    pm_shell::strings::key_names(&text).into_owned()
+}
 
 #[derive(Clone)]
 struct ButtonVisual {
@@ -86,22 +94,22 @@ impl<A: Clone + 'static> AlertState for AlertStateImpl<A> {
 
     fn visual(&self) -> AlertVisual {
         AlertVisual {
-            message: self.alert.message.clone(),
-            informative: self.alert.informative.clone(),
+            message: linux_copy(&self.alert.message),
+            informative: linux_copy(&self.alert.informative),
             critical: self.alert.style == AlertStyle::Critical,
             buttons: self
                 .alert
                 .buttons
                 .iter()
                 .map(|button| ButtonVisual {
-                    label: button.label.to_string(),
+                    label: linux_copy(button.label.as_ref()),
                     default: button.default,
                     destructive: button.destructive,
                 })
                 .collect(),
             suppression: self.alert.suppression.as_ref().map(|suppression| {
                 (
-                    suppression.label.to_string(),
+                    linux_copy(suppression.label.as_ref()),
                     (*self.suppressed.borrow()).unwrap_or(suppression.checked),
                 )
             }),
@@ -351,6 +359,8 @@ pub(crate) struct LinuxAlertHost {
 
 impl LinuxAlertHost {
     pub(crate) fn new(modal: EmbeddedModalHost, tokens: pm_design::Tokens, cx: &mut App) -> Self {
+        #[cfg(not(test))]
+        cx.set_prompt_builder(prompt_renderer);
         let registry = Rc::new(RefCell::new(AlertRegistry::default()));
         let presenter =
             cx.new(|cx| AlertPresenter::new(registry.clone(), modal.clone(), tokens, cx));
@@ -639,6 +649,7 @@ pub(crate) struct AlertPresenter {
     registry: Rc<RefCell<AlertRegistry>>,
     modal: EmbeddedModalHost,
     tokens: pm_design::Tokens,
+    motion: Motion<u64>,
     focus_handles: BTreeMap<String, FocusHandle>,
     focus_order: Vec<(String, FocusHandle)>,
 }
@@ -654,9 +665,14 @@ impl AlertPresenter {
             registry,
             modal,
             tokens,
+            motion: Motion::default(),
             focus_handles: BTreeMap::new(),
             focus_order: Vec::new(),
         }
+    }
+
+    fn motion(&mut self) -> &mut Motion<u64> {
+        &mut self.motion
     }
 
     fn control_focus(&mut self, id: &str, cx: &mut Context<Self>) -> FocusHandle {
@@ -729,55 +745,45 @@ impl AlertPresenter {
     }
 
     fn button(
-        &mut self,
+        &self,
+        kit: &Kit,
         id: ModalId,
         index: usize,
         button: &ButtonVisual,
         focus: Option<&FocusHandle>,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let tokens = &self.tokens;
-        let danger = button.destructive;
-        let default = button.default;
-        div()
-            .id(format!("alert-button-{}-{index}", id.0))
-            .debug_selector(|| format!("alert-button-{}-{index}", id.0))
-            .role(Role::Button)
-            .aria_label(button.label.clone())
-            .flex()
-            .items_center()
-            .justify_center()
-            .h(px(tokens.metrics.control))
-            .min_w(px(80.))
-            .px(px(tokens.space.md))
-            .rounded(px(tokens.radius.md))
-            .bg(rgb(if default {
-                tokens.colors.accent
-            } else if danger {
-                tokens.colors.danger
-            } else {
-                tokens.colors.fill
-            }))
-            .text_color(rgb(if default || danger {
-                tokens.colors.selected_text
-            } else {
-                tokens.colors.text
-            }))
-            .child(button.label.clone())
-            .cursor_pointer()
-            .when_some(focus, |button, focus| button.track_focus(focus))
-            .focus_visible_style(|style| style.bg(rgb(tokens.colors.selected_fill)))
-            .hover_style(|style| {
-                style.bg(rgb(if default || danger {
-                    tokens.colors.accent
-                } else {
-                    tokens.colors.fill_strong
-                }))
-            })
-            .on_click(cx.listener(move |view, _, window, cx| {
+        let kind = if button.default {
+            KitButton::Primary
+        } else if button.destructive {
+            KitButton::Destructive
+        } else {
+            KitButton::Neutral
+        };
+        let (ring, ring_w, _) = kit.t.focus_ring();
+        kit.button(
+            format!("alert-button-{}-{index}", id.0),
+            button.label.clone(),
+            kind,
+            None,
+            None,
+        )
+        .debug_selector(|| format!("alert-button-{}-{index}", id.0))
+        .min_w(px(76.))
+        .cursor_pointer()
+        .when_some(focus, |btn, focus| btn.track_focus(focus))
+        .focus_visible_style(move |style| style.border(px(ring_w)).border_color(rgb(ring)))
+        .on_key_down(|event: &KeyDownEvent, _, cx| {
+            if matches!(event.keystroke.key.as_str(), "enter" | "space")
+                && !event.keystroke.modifiers.modified()
+            {
                 cx.stop_propagation();
-                view.finish(id, |state| state.press_index(index), window, cx);
-            }))
+            }
+        })
+        .on_click(cx.listener(move |view, _, window, cx| {
+            cx.stop_propagation();
+            view.finish(id, |state| state.press_index(index), window, cx);
+        }))
     }
 }
 
@@ -785,6 +791,7 @@ impl Render for AlertPresenter {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // The appearance may have changed since the window opened.
         self.tokens = pm_shell::scale().clone();
+        self.motion.frame(window);
         let shown = self
             .registry
             .borrow()
@@ -835,11 +842,9 @@ impl Render for AlertPresenter {
         }
 
         let tokens = self.tokens.clone();
+        let kit = Kit::new(&tokens, &self.motion, Self::motion, window, cx);
         let outer_radius = tokens.radius.xl;
-        let inset = tokens.space.xs;
-        let nested = tokens.radius.nested(outer_radius, inset);
         let suppression = visual.suppression.clone().map(|(label, checked)| {
-            let box_radius = tokens.radius.nested(tokens.radius.sm, 2.);
             div()
                 .id(format!("alert-suppression-{}", id.0))
                 .debug_selector(|| format!("alert-suppression-{}", id.0))
@@ -847,7 +852,7 @@ impl Render for AlertPresenter {
                 .aria_label(label.clone())
                 .flex()
                 .items_center()
-                .gap(px(tokens.space.sm))
+                .gap(px(tokens.space.md))
                 .cursor_pointer()
                 .when_some(suppression_focus.as_ref(), |row, focus| {
                     row.track_focus(focus)
@@ -861,49 +866,88 @@ impl Render for AlertPresenter {
                 }))
                 .child(
                     div()
-                        .w(px(16.))
-                        .h(px(16.))
-                        .rounded(px(box_radius))
-                        .border_1()
-                        .border_color(rgb(tokens.colors.hairline))
-                        .bg(rgb(if checked {
-                            tokens.colors.accent
-                        } else {
-                            tokens.colors.field
-                        }))
+                        .size(px(16.))
+                        .rounded(px(tokens.radius.xs))
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_size(px(11.))
-                        .text_color(rgb(tokens.colors.selected_text))
-                        .child(if checked { "✓" } else { "" }),
+                        .when(checked, |d| {
+                            let mark = tokens.colors.selected_text;
+                            d.bg(rgb(tokens.colors.accent)).child(
+                                canvas(
+                                    |_, _, _| (),
+                                    move |bounds, _, window, _| {
+                                        let w = f32::from(bounds.size.width);
+                                        let h = f32::from(bounds.size.height);
+                                        let at = |x: f32, y: f32| {
+                                            bounds.origin + point(px(x * w), px(y * h))
+                                        };
+                                        let mut path = PathBuilder::stroke(px(1.6));
+                                        path.move_to(at(0.22, 0.52));
+                                        path.line_to(at(0.42, 0.74));
+                                        path.line_to(at(0.78, 0.28));
+                                        if let Ok(built) = path.build() {
+                                            window.paint_path(built, rgb(mark));
+                                        }
+                                    },
+                                )
+                                .size_full(),
+                            )
+                        })
+                        .when(!checked, |d| {
+                            d.bg(rgb(tokens.colors.field))
+                                .shadow(pm_shell::kit::well_edge(&tokens))
+                        }),
                 )
                 .child(
                     div()
-                        .text_size(px(tokens.typography.body))
+                        .text_role(&tokens, Text::Body)
                         .text_color(rgb(tokens.colors.text))
                         .child(label),
                 )
                 .into_any_element()
         });
-        let buttons = visual
+        // Render secondary buttons left-to-right (reversed from macOS logical
+        // order) and always place the default button at the far right.
+        let mut display_order: Vec<usize> = visual
             .buttons
             .iter()
             .enumerate()
-            .map(|(index, button)| {
-                self.button(id, index, button, focuses.get(index), cx)
+            .filter(|(_, b)| !b.default)
+            .map(|(i, _)| i)
+            .rev()
+            .collect();
+        display_order.extend(
+            visual
+                .buttons
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| b.default)
+                .map(|(i, _)| i),
+        );
+        let buttons = display_order
+            .into_iter()
+            .map(|index| {
+                self.button(&kit, id, index, &visual.buttons[index], focuses.get(index), cx)
                     .into_any_element()
             })
             .collect::<Vec<_>>();
+        let viewport_h = f32::from(window.viewport_size().height);
+        let top_offset = if viewport_h > 0. {
+            (viewport_h * 0.18).clamp(88., 180.)
+        } else {
+            112.
+        };
         let registry_id = id;
         div()
             .id("linux-alert-layer")
             .size_full()
             .occlude()
-            .bg(hsla(0., 0., 0., 0.28))
+            .bg(hsla(0., 0., 0., 0.48))
             .flex()
             .items_start()
             .justify_center()
+            .pt(px(top_offset))
             .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
             .child(
                 div()
@@ -911,18 +955,15 @@ impl Render for AlertPresenter {
                     .debug_selector(|| "linux-alert".into())
                     .role(Role::AlertDialog)
                     .aria_label(visual.message.clone())
-                    .mt(px(tokens.space.xl * 2.))
-                    .w(px(460.))
+                    .w(px(420.))
                     .max_w(relative(0.9))
-                    .p(px(tokens.space.lg))
-                    .rounded(px(outer_radius))
-                    .bg(rgb(tokens.colors.panel_secondary))
+                    .p(px(tokens.metrics.sheet_inset))
+                    .corner(&tokens, outer_radius)
+                    .bg(rgb(tokens.colors.floating))
                     .text_color(rgb(tokens.colors.text))
-                    .text_size(px(tokens.typography.body))
-                    .shadow(pm_shell::kit::shadows(&tokens, pm_design::Elevation::Menu))
-                    .when(visual.critical, |dialog| {
-                        dialog.border_1().border_color(rgb(tokens.colors.danger))
-                    })
+                    .text_role(&tokens, Text::Reading)
+                    .font_family(pm_design::TEXT_FONT)
+                    .elevated(&tokens, Elevation::Sheet)
                     .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
                     .on_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
                         let key = event.keystroke.key.as_str();
@@ -954,8 +995,7 @@ impl Render for AlertPresenter {
                     }))
                     .child(
                         div()
-                            .text_size(px(tokens.typography.heading))
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_role(&tokens, Text::Heading)
                             .text_color(rgb(if visual.critical {
                                 tokens.colors.danger
                             } else {
@@ -966,30 +1006,256 @@ impl Render for AlertPresenter {
                     .when(!visual.informative.is_empty(), |dialog| {
                         dialog.child(
                             div()
-                                .mt(px(tokens.space.sm))
+                                .mt(px(tokens.space.md))
+                                .text_role(&tokens, Text::Reading)
                                 .text_color(rgb(tokens.colors.secondary))
                                 .child(visual.informative.clone()),
                         )
                     })
                     .when_some(suppression, |dialog, suppression| {
-                        dialog.child(div().mt(px(tokens.space.md)).child(suppression))
+                        dialog.child(div().mt(px(tokens.space.lg)).child(suppression))
                     })
                     .child(
                         div()
-                            .mt(px(tokens.space.lg))
+                            .mt(px(tokens.space.xl))
                             .flex()
-                            .flex_row_reverse()
-                            .gap(px(tokens.space.sm))
+                            .items_center()
+                            .justify_end()
+                            .gap(px(tokens.space.md))
                             .children(buttons),
-                    )
-                    .child(
-                        // Keep the nested radius calculation live in the alert
-                        // surface vocabulary; future accessory wells use it.
-                        div().w(px(0.)).h(px(0.)).rounded(px(nested)),
                     ),
             )
+            .child(kit.settle())
             .into_any_element()
     }
+}
+
+#[cfg(not(test))]
+struct LinuxPromptRenderer {
+    critical: bool,
+    message: String,
+    detail: Option<String>,
+    actions: Vec<(String, bool)>,
+    action_focus: Vec<FocusHandle>,
+    focus: FocusHandle,
+    motion: Motion<u64>,
+}
+
+#[cfg(not(test))]
+impl LinuxPromptRenderer {
+    fn motion(&mut self) -> &mut Motion<u64> {
+        &mut self.motion
+    }
+
+    fn display_order(&self) -> Vec<usize> {
+        let mut order: Vec<usize> = (1..self.actions.len()).collect();
+        if !self.actions.is_empty() {
+            order.push(0);
+        }
+        order
+    }
+
+    fn cycle_focus(&self, backwards: bool, window: &mut Window, cx: &mut App) {
+        let order = self.display_order();
+        if order.is_empty() {
+            return;
+        }
+        let current = window.focused(cx).and_then(|focused| {
+            order
+                .iter()
+                .position(|&ix| self.action_focus[ix] == focused)
+        });
+        let next = match (current, backwards) {
+            (Some(pos), true) => pos.checked_sub(1).unwrap_or(order.len() - 1),
+            (Some(pos), false) => (pos + 1) % order.len(),
+            (None, true) => order.len() - 1,
+            (None, false) => 0,
+        };
+        window.focus(&self.action_focus[order[next]], cx);
+    }
+
+    fn cancel_index(&self) -> Option<usize> {
+        self.actions
+            .iter()
+            .position(|(_, cancel)| *cancel)
+            .or_else(|| {
+                self.actions
+                    .iter()
+                    .position(|(label, _)| label.eq_ignore_ascii_case("cancel"))
+            })
+    }
+}
+
+#[cfg(not(test))]
+impl EventEmitter<PromptResponse> for LinuxPromptRenderer {}
+
+#[cfg(not(test))]
+impl Focusable for LinuxPromptRenderer {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+#[cfg(not(test))]
+impl Render for LinuxPromptRenderer {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tokens = pm_shell::scale().clone();
+        self.motion.frame(window);
+        let kit = Kit::new(&tokens, &self.motion, Self::motion, window, cx);
+        let (ring, ring_w, _) = kit.t.focus_ring();
+        let display_order = self.display_order();
+        let buttons = display_order
+            .into_iter()
+            .map(|ix| {
+                let (ref label, _) = self.actions[ix];
+                let kind = if ix == 0 {
+                    KitButton::Primary
+                } else {
+                    KitButton::Neutral
+                };
+                kit.button(
+                    format!("linux-prompt-button-{ix}"),
+                    label.clone(),
+                    kind,
+                    None,
+                    None,
+                )
+                .min_w(px(76.))
+                .cursor_pointer()
+                .track_focus(&self.action_focus[ix])
+                .focus_visible_style(move |style| style.border(px(ring_w)).border_color(rgb(ring)))
+                .on_key_down(|event: &KeyDownEvent, _, cx| {
+                    if matches!(event.keystroke.key.as_str(), "enter" | "space")
+                        && !event.keystroke.modifiers.modified()
+                    {
+                        cx.stop_propagation();
+                    }
+                })
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    cx.emit(PromptResponse(ix));
+                    cx.stop_propagation();
+                }))
+                .into_any_element()
+            })
+            .collect::<Vec<_>>();
+        let viewport_h = f32::from(window.viewport_size().height);
+        let top_offset = if viewport_h > 0. {
+            (viewport_h * 0.18).clamp(88., 180.)
+        } else {
+            112.
+        };
+        div()
+            .id("linux-prompt-layer")
+            .size_full()
+            .occlude()
+            .bg(hsla(0., 0., 0., 0.48))
+            .flex()
+            .items_start()
+            .justify_center()
+            .pt(px(top_offset))
+            .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+            .child(
+                div()
+                    .id("linux-prompt")
+                    .role(Role::AlertDialog)
+                    .aria_label(self.message.clone())
+                    .track_focus(&self.focus)
+                    .w(px(420.))
+                    .max_w(relative(0.9))
+                    .p(px(tokens.metrics.sheet_inset))
+                    .corner(&tokens, tokens.radius.xl)
+                    .bg(rgb(tokens.colors.floating))
+                    .text_color(rgb(tokens.colors.text))
+                    .text_role(&tokens, Text::Reading)
+                    .font_family(pm_design::TEXT_FONT)
+                    .elevated(&tokens, Elevation::Sheet)
+                    .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+                    .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+                        match event.keystroke.key.as_str() {
+                            "tab" => {
+                                cx.stop_propagation();
+                                view.cycle_focus(event.keystroke.modifiers.shift, window, cx);
+                            }
+                            "enter" => {
+                                cx.stop_propagation();
+                                if !view.actions.is_empty() {
+                                    cx.emit(PromptResponse(0));
+                                }
+                            }
+                            "escape" => {
+                                if let Some(ix) = view.cancel_index() {
+                                    cx.stop_propagation();
+                                    cx.emit(PromptResponse(ix));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }))
+                    .child(
+                        div()
+                            .text_role(&tokens, Text::Heading)
+                            .text_color(rgb(if self.critical {
+                                tokens.colors.danger
+                            } else {
+                                tokens.colors.text
+                            }))
+                            .child(self.message.clone()),
+                    )
+                    .when_some(self.detail.clone(), |dialog, detail| {
+                        dialog.child(
+                            div()
+                                .mt(px(tokens.space.md))
+                                .text_role(&tokens, Text::Reading)
+                                .text_color(rgb(tokens.colors.secondary))
+                                .child(detail),
+                        )
+                    })
+                    .child(
+                        div()
+                            .mt(px(tokens.space.xl))
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(tokens.space.md))
+                            .children(buttons),
+                    ),
+            )
+            .child(kit.settle())
+            .into_any_element()
+    }
+}
+
+#[cfg(not(test))]
+fn prompt_renderer(
+    level: PromptLevel,
+    message: &str,
+    detail: Option<&str>,
+    actions: &[PromptButton],
+    handle: PromptHandle,
+    window: &mut Window,
+    cx: &mut App,
+) -> RenderablePromptHandle {
+    let view = cx.new(|cx| LinuxPromptRenderer {
+        critical: level == PromptLevel::Critical,
+        message: linux_copy(message),
+        detail: detail.map(linux_copy),
+        actions: actions
+            .iter()
+            .map(|action| (linux_copy(action.label().as_ref()), action.is_cancel()))
+            .collect(),
+        action_focus: actions
+            .iter()
+            .map(|_| cx.focus_handle().tab_stop(true))
+            .collect(),
+        focus: cx.focus_handle(),
+        motion: Motion::default(),
+    });
+    let default_focus = view.read(cx).action_focus.first().cloned();
+    let handle = handle.with_view(view, window, cx);
+    if let Some(focus) = default_focus {
+        window.focus(&focus, cx);
+    }
+    handle
 }
 
 #[cfg(test)]

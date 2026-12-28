@@ -20,10 +20,7 @@ pub type ProjectLibrary = LinuxHome;
 
 impl LinuxHome {
     pub fn clear_search(&mut self, cx: &mut Context<Self>) {
-        let mut query = self.library_controller().query.clone();
-        query.text.clear();
-        let _ = self.library_controller_mut().set_query(query);
-        self.pump(cx);
+        self.clear_search_input(cx);
     }
 }
 

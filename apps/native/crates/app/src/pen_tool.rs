@@ -901,7 +901,13 @@ impl GizmoSurface {
                 (_, Some(pose), Some(Hover::Segment(segment))) => PointerEdit::Segment {
                     target: pose.targets[segment.target].clone(),
                     segment,
-                    bend: tool.edits_points() && (tool == Tool::Bend || event.modifiers.platform),
+                    bend: tool.edits_points()
+                        && (tool == Tool::Bend
+                            || if cfg!(target_os = "linux") {
+                                event.modifiers.control
+                            } else {
+                                event.modifiers.platform
+                            }),
                 },
                 (Tool::Pen, _, None) => {
                     let Some(draw) = self.begin_placement(

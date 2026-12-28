@@ -51,6 +51,9 @@ pub(crate) const TOOLS: [(&str, &str, &str); 8] = [
     ("toolAnchor", "scope", "Anchor (Y)"),
     ("toolShape", "square.on.circle", "Shape (Q)"),
     ("toolPen", "pencil.tip", "Pen (G)"),
+    #[cfg(target_os = "linux")]
+    ("toolText", "textformat", "Text (Ctrl+T)"),
+    #[cfg(not(target_os = "linux"))]
     ("toolText", "textformat", "Text (⌘T)"),
     ("toolHand", "hand.raised", "Hand (H)"),
     ("toolZoom", "magnifyingglass", "Zoom (Z)"),

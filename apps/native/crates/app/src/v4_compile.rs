@@ -723,6 +723,10 @@ impl Prepared {
         if let Some((time, transport)) = timeline_time {
             anchors.extend([time, transport]);
         }
+        #[cfg(target_os = "linux")]
+        if let Some(&viewer_time) = semantics.get("viewer.time") {
+            anchors.insert(viewer_time);
+        }
         let header = header(&surface);
         let quotes = if spec.agent_surface {
             crate::v4_quote::Sources::of(&surface, &nodes)
@@ -937,7 +941,14 @@ fn compile(
     // family (text resolution falls back to the proportional face); the
     // editors fall back to Menlo, so code reads the same everywhere.
     if variant(node) == Some("code") {
-        sheet = sheet.font_family("Menlo");
+        #[cfg(target_os = "linux")]
+        {
+            sheet = sheet.font_family("DejaVu Sans Mono");
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            sheet = sheet.font_family("Menlo");
+        }
     }
     if node.id == 0 || node.parent == Some(0) {
         sheet = sheet.size_full();
@@ -1518,6 +1529,38 @@ fn compile(
             compiled.sheet.box_shadow = None;
         }
     }
+    #[cfg(target_os = "linux")]
+    {
+        let is_section_text_action = component == Some(Component::ToolbarItem)
+            && titled
+            && header_id.is_some_and(|id| id.starts_with("section-action:"));
+        if is_section_text_action {
+            let h = (t.metrics.field - t.space.xs).max(18.);
+            compiled.sheet = walled(
+                compiled
+                    .sheet
+                    .h(px(h))
+                    .min_h(px(h))
+                    .min_w(px(0.))
+                    .px(px(t.metrics.gap)),
+                t,
+            );
+        }
+        let holds_section_text_actions = !node.children.is_empty()
+            && node.children.iter().all(|child| {
+                surface.node(*child).is_some_and(|c| {
+                    Component::of(c) == Some(Component::ToolbarItem)
+                        && (!c.children.is_empty() || !c.text.is_empty())
+                        && c.props
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .is_some_and(|id| id.starts_with("section-action:"))
+                })
+            });
+        if holds_section_text_actions {
+            compiled.sheet = compiled.sheet.gap(px(t.space.xs));
+        }
+    }
     let symbol = node
         .props
         .get("metadata")
@@ -1813,7 +1856,8 @@ fn compile(
                 words.to_owned().into()
             } else {
                 let words = pm_shell::strings::apply(words);
-                pm_shell::strings::key_names(&words).into_owned().into()
+                let words = pm_shell::strings::key_names(&words);
+                pm_shell::strings::linux_copy(&words).into_owned().into()
             })
         } else if component == Some(Component::PopUpButton) {
             popup_title(node)
@@ -2362,11 +2406,18 @@ fn apply(mut e: StyleRefinement, style: &pm_surface::Props, table: &TokenTable) 
             }
             "textOverflow" => {
                 if s == Some("ellipsis") {
-                    // One line fades out, as the timeline's names do; text
-                    // that wraps ends in an ellipsis.
-                    e = e
-                        .text_fade(px(crate::timeline_surface::NAME_FADE))
-                        .overflow_hidden();
+                    #[cfg(target_os = "linux")]
+                    {
+                        e = e.text_ellipsis().overflow_hidden();
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        // One line fades out, as the timeline's names do; text
+                        // that wraps ends in an ellipsis.
+                        e = e
+                            .text_fade(px(crate::timeline_surface::NAME_FADE))
+                            .overflow_hidden();
+                    }
                 } else if s == Some("middle") {
                     // A command or a path keeps its start and its end.
                     e = e.text_ellipsis_middle().overflow_hidden();

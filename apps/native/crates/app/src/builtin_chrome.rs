@@ -96,8 +96,10 @@ impl Controller {
         let use_native_style = state["nativeStyleOverride"] == true && !forked;
         runtime.update_status_bar(state);
         // Native style overrides retain their exact look in the stock bar.
-        // A fork is still drawn; its author sees the resolved native styles.
-        if use_native_style {
+        // On Linux the stock bar is drawn directly by the shell so its glyph
+        // chevron, hover state and panel-inset alignment stay native GPUI; a
+        // forked status-bar extension still draws its own surface.
+        if use_native_style || (cfg!(target_os = "linux") && !forked) {
             return None;
         }
         let generation = *self.builtins.generations.get(id)?;

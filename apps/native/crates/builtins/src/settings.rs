@@ -100,11 +100,18 @@ impl Backend {
     pub(crate) fn account_rows(&mut self) -> Vec<Value> {
         let mut rows = cloud_rows(&self.native.facts["cloud"]);
         #[cfg(target_os = "linux")]
-        for row in &mut rows {
-            if row["id"] == "account.remember" {
-                row["hidden"] = json!(true);
-            } else if row["action"] == "account.sign-in" && self.native.facts["cloud"]["sessionEnded"] != true {
-                row["detail"] = json!("Sign in by email to manage your plan and use Powermove Cloud.");
+        {
+            let mut saw_remember = false;
+            for row in &mut rows {
+                if row["id"] == "account.remember" {
+                    row["hidden"] = json!(true);
+                    saw_remember = true;
+                } else if row["action"] == "account.sign-in" && self.native.facts["cloud"]["sessionEnded"] != true {
+                    row["detail"] = json!("Sign in by email to manage your plan and use Powermove Cloud.");
+                }
+            }
+            if !saw_remember {
+                rows.push(json!({"id":"account.remember","section":"account","hidden":true}));
             }
         }
         #[cfg(target_os = "linux")]
@@ -124,7 +131,11 @@ impl Backend {
         rows.extend(agent_client_rows(&self.native.facts["agentClients"]));
         let on = self.kernel.state().settings.get("agentUserMcpServers")
             == Some(&pm_model::Value::Bool(true));
-        rows.push(user_mcp_row(on, &self.native.facts["userMcp"]));
+        let mut user_mcp = user_mcp_row(on, &self.native.facts["userMcp"]);
+        if let Ok(fields) = self.fields(&json!(["agents.user-mcp"])) {
+            user_mcp["binding"] = fields["agents.user-mcp"].clone();
+        }
+        rows.push(user_mcp);
         rows
     }
     /// Settings › Providers: three providers, each for its harness (the
@@ -639,7 +650,7 @@ impl Backend {
                 "detail":"Removes proxies, optimized media and renders the open project doesn’t use. Originals, attached proxies and this project’s media stay."}),
             json!({"id":"media.reveal","section":"media","group":"Storage",
                 "label":"Storage Folder","control":"action","action":"media.reveal",
-                "actionLabel":"Show in Finder"}),
+                "actionLabel":if cfg!(target_os = "macos") { "Show in Finder" } else { "Open Folder" }}),
         ]);
         rows.extend(protected_folders_row(&media["folders"]));
         Ok(rows)

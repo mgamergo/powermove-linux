@@ -11,7 +11,7 @@ use std::sync::Arc;
 /// Both the application and project runtimes use the same account and tool host.
 pub fn environment(
     profile: PathBuf,
-    cx: &gpui::App,
+    cx: &mut gpui::App,
 ) -> (
     pm_agents::launch::Environment,
     Arc<pm_agents::account::Opener>,
@@ -22,6 +22,7 @@ pub fn environment(
         pm_mcp::catalog::composition_names(),
     );
     environment.keychain_prefix = "com.powermove.native".into();
+    environment.user_mcp = crate::user_mcp::switch(cx);
     let net: Arc<dyn Net> = Arc::new(ReqwestNet);
     environment.net = Some(Reroute::from_env(&environment.vars, net));
     environment.secrets = Some(secrets(&profile));

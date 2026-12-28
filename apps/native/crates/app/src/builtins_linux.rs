@@ -20,7 +20,6 @@ include!("builtin_playback.rs");
 pub(crate) enum PanelMenuAnswer {
     Index,
     Id,
-    AgentValue,
 }
 
 pub(crate) struct CompilePanelMenu {
@@ -87,6 +86,7 @@ pub struct Host {
     /// First publications whose SurfaceView has not been laid out yet.
     pub pending: BTreeMap<String, Publication>,
     pub views: BTreeMap<String, Entity<crate::v4_view::SurfaceView>>,
+    pub headers: BTreeMap<String, Entity<crate::v4_view::HeaderView>>,
     pub natives: crate::v4_view::Natives,
     pub timeline: Option<Entity<crate::timeline_surface::TimelineSurface>>,
     pub gizmos: Option<Entity<crate::gizmo::GizmoSurface>>,
@@ -117,9 +117,12 @@ pub struct Host {
     pub settings_sidebar: Value,
     pub settings_page: Option<String>,
     pub settings_modal: Option<ModalId>,
+    pub settings_sheet_focus: Option<gpui::FocusHandle>,
+    pub settings_page_focus: Option<gpui::FocusHandle>,
     pub settings_sheet_application: bool,
     pub settings_host: crate::seams::settings::LinuxSettingsHost,
     pub panel_menus: BTreeMap<String, CompilePanelMenu>,
+    pub agent_menu: Option<Entity<crate::compile_agent_view::AgentMenuView>>,
     pub native_menu: Option<crate::v4_native::PendingMenu>,
     /// The timeline's open row menu answer while its shell menu is up.
     pub timeline_menu: Option<crate::timeline_surface::Choose>,
@@ -127,13 +130,15 @@ pub struct Host {
     pub viewer_place: Option<pm_shell::layout::Rect>,
     pub(crate) project_preview: Option<crate::linux::project_preview::ProjectPreview>,
     pub export_modal: Option<ModalId>,
-    pub(crate) settings_chrome: Option<()>,
+    pub(crate) settings_chrome: Option<Entity<crate::settings_form::SettingsSheet>>,
+    pub scrolls: BTreeMap<String, gpui::ScrollHandle>,
 }
 
 impl Default for Host {
     fn default() -> Self {
         Self {
             settings_chrome: None,
+            scrolls: Default::default(),
             controls: Default::default(),
             timeline_chrome: Default::default(),
             clip_styles: Default::default(),
@@ -177,6 +182,7 @@ impl Default for Host {
             fact_updates: 0,
             pending: BTreeMap::new(),
             views: BTreeMap::new(),
+            headers: BTreeMap::new(),
             natives: crate::v4_view::Natives::default(),
             timeline: None,
             gizmos: None,
@@ -203,9 +209,12 @@ impl Default for Host {
             settings_sidebar: Value::Null,
             settings_page: None,
             settings_modal: None,
+            settings_sheet_focus: None,
+            settings_page_focus: None,
             settings_sheet_application: false,
             settings_host: Default::default(),
             panel_menus: BTreeMap::new(),
+            agent_menu: None,
             native_menu: None,
             timeline_menu: None,
             timeline_place: None,
@@ -1164,6 +1173,7 @@ impl Controller {
             "vectorEdit": editing_points.then_some(vector_edit),
             "vectorGhosts": vector_ghosts,
             "skimming": self.skimming.on,
+            "reduceInterfaceMotion": pm_shell::reduce_interface_motion(),
             "shortcuts": self.shortcuts_page,
             "interfaceMods": &self.builtins.interface_mods,
             "agentStarters": &self.builtins.interface_mods["agentStarters"],
@@ -1173,6 +1183,7 @@ impl Controller {
             "settingsVersion": crate::version::current_version(),
             "agentPopover": false,
             "agentClients": crate::compile_agent_clients::fact(cx),
+            "userMcp": crate::user_mcp::fact(cx),
             "cloud": crate::cloud::fact(cx),
         })
     }
@@ -1370,7 +1381,11 @@ impl Controller {
         self.builtins.open = open.iter().map(|id| (*id).to_owned()).collect();
         for panel in pm_builtins::BUILTIN_PANELS.iter() {
             let id = panel.id.as_str();
-            let shown = open.contains(&id);
+            let shown = match id {
+                "settings" => self.builtins.settings_modal.is_some(),
+                "export" => self.builtins.export_modal.is_some(),
+                _ => open.contains(&id),
+            };
             if shown && (runtime.is_parked(id) || !self.builtins.mounts.contains(id)) {
                 self.start_builtin(id, false, cx);
             } else if !shown
@@ -1390,7 +1405,12 @@ impl Controller {
                     };
                     let _ = this.update(cx, |v, cx| {
                         v.builtins.parking.remove(&panel);
-                        if parked && v.builtins.open.contains(&panel) {
+                        let still_shown = match panel.as_str() {
+                            "settings" => v.builtins.settings_modal.is_some(),
+                            "export" => v.builtins.export_modal.is_some(),
+                            _ => v.builtins.open.contains(&panel),
+                        };
+                        if parked && still_shown {
                             v.start_builtin(&panel, false, cx);
                         }
                     });
@@ -1507,6 +1527,9 @@ impl Controller {
                     cx,
                 )
             });
+            if !matches!(id, "viewer" | "timeline" | "agent") {
+                view.update(cx, |v, _| v.grows = true);
+            }
             if id == "timeline" {
                 self.builtins.natives.outline.bind(view.downgrade());
             }
@@ -1560,6 +1583,59 @@ impl Controller {
         Some(view)
     }
 
+    pub fn builtin_header(
+        &mut self,
+        id: &str,
+        bounds: pm_shell::layout::Rect,
+        tabbed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let place = self.builtins.timeline_place;
+        let viewer_place = self.builtins.viewer_place;
+        let _ = self.builtin_panel(id, bounds, window, cx);
+        self.builtins.timeline_place = place;
+        self.builtins.viewer_place = viewer_place;
+        let view = self.builtins.views.get(id)?.clone();
+        if !view.read(cx).has_header() {
+            return None;
+        }
+        let header = self
+            .builtins
+            .headers
+            .entry(id.into())
+            .or_insert_with(|| cx.new(|cx| crate::v4_view::HeaderView::new(view.clone(), cx)))
+            .clone();
+        header.update(cx, |h, cx| h.set_tabbed(tabbed, cx));
+        let viewer_time = (id == "viewer").then(|| crate::viewer2::live_timecode_overlay(self, view, cx));
+        if tabbed {
+            return Some(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_none()
+                    .h_full()
+                    .child(header)
+                    .children(viewer_time)
+                    .into_any_element(),
+            );
+        }
+        let agent_pad = (id == "agent").then(|| {
+            let m = self.host.borrow().tokens.metrics;
+            ((m.agent_gap - m.pill_inset).max(0.), m.gap)
+        });
+        Some(
+            div()
+                .relative()
+                .w_full()
+                .h_full()
+                .when_some(agent_pad, |d, (left, right)| d.pl(px(left)).pr(px(right)))
+                .child(header.cached(StyleRefinement::default().w_full().h_full()))
+                .children(viewer_time)
+                .into_any_element(),
+        )
+    }
+
     /// Shows the Export sheet inside the compile shell's embedded modal slot.
     /// The panel realm, model, surface view, platform requests and publication
     /// drain are the shared v4 implementation; only the sheet presenter is the
@@ -1602,9 +1678,11 @@ impl Controller {
             let mut modal = self.compile_sheet_host.borrow().modal();
             let modal_id = modal.reserve(ModalPlacement::Sheet(owner));
             let fill = tokens.colors.panel;
+            let border = tokens.colors.separator;
             let width = tokens.metrics.sheet_width_wide;
             let height = tokens.metrics.settings_height;
             let radius = tokens.radius.xl;
+            let shadows = pm_shell::kit::shadows(&tokens, pm_design::Elevation::Sheet);
             let view = view.downgrade();
             modal.present(
                 modal_id,
@@ -1615,18 +1693,26 @@ impl Controller {
                     );
                     gpui::div()
                         .size_full()
+                        .bg(gpui::hsla(0., 0., 0., 0.28))
                         .flex()
                         .items_center()
                         .justify_center()
                         .child(
                             gpui::div()
-                                .debug_selector(|| "export-card".into())
-                                .w(gpui::px(width))
-                                .h(gpui::px(height))
                                 .rounded(gpui::px(radius))
-                                .overflow_hidden()
-                                .bg(gpui::rgb(fill))
-                                .child(content),
+                                .border_1()
+                                .border_color(gpui::rgb(border))
+                                .shadow(shadows.clone())
+                                .child(
+                                    gpui::div()
+                                        .debug_selector(|| "export-card".into())
+                                        .w(gpui::px(width))
+                                        .h(gpui::px(height))
+                                        .rounded(gpui::px(radius))
+                                        .overflow_hidden()
+                                        .bg(gpui::rgb(fill))
+                                        .child(content),
+                                ),
                         )
                         .into_any_element()
                 }),
@@ -1712,6 +1798,7 @@ impl Controller {
         }
         self.builtins.pending.clear();
         self.builtins.views.clear();
+        self.builtins.headers.clear();
         self.builtins.natives.views.borrow_mut().clear();
         self.builtins.natives.published.replace(None);
         self.builtins.timeline = None;
@@ -1776,8 +1863,28 @@ impl Controller {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
-        self.builtin_view(id, bounds, window, cx)
-            .map(|view| view.into_any_element())
+        let view = self.builtin_view(id, bounds, window, cx)?;
+        if !view.read(cx).grows {
+            return Some(view.into_any_element());
+        }
+        let tokens = self.host.borrow().tokens().panel(id);
+        let body = (bounds.h - tokens.metrics.header).max(0.);
+        let handle = self.builtins.scrolls.entry(id.into()).or_default().clone();
+        view.update(cx, |v, _| {
+            v.scrolls_in(&handle);
+            v.placed_at(bounds.y);
+        });
+        let height = view.read(cx).body_height(body);
+        Some(
+            div()
+                .id(SharedString::from(format!("panel-body-{id}")))
+                .w_full()
+                .h(px(body))
+                .overflow_y_scroll()
+                .track_scroll(&handle)
+                .child(div().w_full().h(px(height)).child(view))
+                .into_any_element(),
+        )
     }
 
     /// Writes the viewer placement now or after `after`, replacing any write
@@ -2291,8 +2398,14 @@ impl Controller {
                 self.message = error;
                 cx.notify();
             } else {
+                if id.starts_with("media.background") {
+                    self.engine
+                        .render_cache()
+                        .set_background(self.pro_media.preferences().background());
+                }
                 crate::session::sync_render_storage(&self.pro_media, &self.engine);
                 self.update_builtins(cx);
+                self.update_application_builtins(cx);
             }
             return;
         }

@@ -118,6 +118,7 @@ pub(crate) type PasteHandler = Rc<dyn Fn(&ClipboardItem) -> bool>;
 pub struct TextInputView {
     pub(crate) paste_handler: Option<PasteHandler>,
     pub focus: FocusHandle,
+    tab_index: isize,
     pub text: Zeroizing<String>,
     pub placeholder: String,
     label: String,
@@ -130,6 +131,7 @@ pub struct TextInputView {
     drag: Option<NumberDrag>,
     pub tokens: pm_design::Tokens,
     fill: bool,
+    center_single_line: bool,
     saved: Zeroizing<String>,
     anchor: usize,
     cursor: usize,
@@ -145,6 +147,12 @@ pub struct TextInputView {
     wrapped_lines: usize,
     min_lines: usize,
     max_lines: usize,
+    #[cfg(target_os = "linux")]
+    scroll_y: Rc<std::cell::Cell<f32>>,
+    #[cfg(target_os = "linux")]
+    max_scroll: Rc<std::cell::Cell<f32>>,
+    #[cfg(target_os = "linux")]
+    follow_caret: Rc<std::cell::Cell<bool>>,
     /// UTF-16 offset and colour of a host diagnostic mark (a parser error).
     diagnostic: Option<(usize, u32)>,
     layout: Rc<RefCell<Option<(Bounds<Pixels>, ShapedText)>>>,
@@ -176,6 +184,7 @@ impl TextInputView {
         Self {
             paste_handler: None,
             focus: cx.focus_handle().tab_stop(true),
+            tab_index: 0,
             saved: Zeroizing::new(text.clone()),
             text: Zeroizing::new(text),
             placeholder: String::new(),
@@ -188,6 +197,7 @@ impl TextInputView {
             drag: None,
             tokens,
             fill: false,
+            center_single_line: false,
             anchor: len,
             cursor: len,
             marked: None,
@@ -201,7 +211,13 @@ impl TextInputView {
             measured_width: Rc::default(),
             wrapped_lines: 1,
             min_lines: 1,
-            max_lines: 6,
+            max_lines: if kind == TextInputKind::Composer { 8 } else { 6 },
+            #[cfg(target_os = "linux")]
+            scroll_y: Rc::default(),
+            #[cfg(target_os = "linux")]
+            max_scroll: Rc::default(),
+            #[cfg(target_os = "linux")]
+            follow_caret: Rc::default(),
             diagnostic: None,
             layout: Rc::default(),
         }
@@ -241,6 +257,14 @@ impl TextInputView {
         self.fill = fill;
     }
 
+    pub fn set_center_single_line(&mut self, center: bool) {
+        self.center_single_line = center;
+    }
+
+    pub fn is_single_line(&self) -> bool {
+        self.min_lines <= 1 && self.line_count() <= 1 && self.wrapped_lines <= 1
+    }
+
     pub fn set_placeholder(&mut self, placeholder: &str) {
         self.placeholder = placeholder.to_owned();
     }
@@ -249,6 +273,24 @@ impl TextInputView {
     /// Ordinary panel fields leave them bubbling to the panel.
     pub fn set_key_events(&mut self, key_events: bool) {
         self.key_events = key_events;
+    }
+
+    pub fn set_disabled(&mut self, disabled: bool) {
+        self.disabled = disabled;
+        self.focus = self
+            .focus
+            .clone()
+            .tab_stop(!self.disabled && self.tab_index >= 0)
+            .tab_index(self.tab_index.max(0));
+    }
+
+    pub fn set_tab_index(&mut self, index: isize) {
+        self.tab_index = index;
+        self.focus = self
+            .focus
+            .clone()
+            .tab_stop(!self.disabled && index >= 0)
+            .tab_index(index.max(0));
     }
 
     pub fn set_value(&mut self, text: &str, cx: &mut Context<Self>) {
@@ -404,6 +446,8 @@ impl TextInputView {
     pub fn begin_editing_at_end(&mut self, cx: &mut Context<Self>) {
         self.anchor = self.text.len();
         self.cursor = self.anchor;
+        #[cfg(target_os = "linux")]
+        self.follow_caret.set(true);
         cx.notify();
     }
 
@@ -591,6 +635,8 @@ impl TextInputView {
     }
 
     fn edited(&self, cx: &mut Context<Self>) {
+        #[cfg(target_os = "linux")]
+        self.follow_caret.set(true);
         let text = self.public_text();
         cx.emit(Edit::Input(text.clone()));
         self.emit_portable(TextEvent::Changed(text), cx);
@@ -655,6 +701,8 @@ impl TextInputView {
     }
 
     fn key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_os = "linux")]
+        self.follow_caret.set(true);
         let stroke = &event.keystroke;
         let modifiers = stroke.modifiers;
         if modifiers.secondary() && !modifiers.alt && !modifiers.shift && self.marked.is_none() {
@@ -718,6 +766,81 @@ impl TextInputView {
                 "y" => {
                     if !self.redo_edit(cx) {
                         return;
+                    }
+                }
+                "backspace" => {
+                    let selection = self.selection();
+                    let range = if !selection.is_empty() {
+                        selection
+                    } else {
+                        word_before(&self.text, self.cursor)..self.cursor
+                    };
+                    if !range.is_empty() {
+                        self.replace(range, "");
+                        self.edited(cx);
+                    }
+                }
+                "delete" => {
+                    let selection = self.selection();
+                    let range = if !selection.is_empty() {
+                        selection
+                    } else {
+                        self.cursor..word_after(&self.text, self.cursor)
+                    };
+                    if !range.is_empty() {
+                        self.replace(range, "");
+                        self.edited(cx);
+                    }
+                }
+                "left" | "right" => {
+                    self.cursor = if stroke.key == "left" {
+                        word_before(&self.text, self.cursor)
+                    } else {
+                        word_after(&self.text, self.cursor)
+                    };
+                    self.anchor = self.cursor;
+                    self.emit_canvas_selection(cx);
+                }
+                _ => return,
+            }
+        } else if (modifiers.secondary() || modifiers.alt)
+            && !modifiers.platform
+            && self.marked.is_none()
+        {
+            match stroke.key.as_str() {
+                "left" | "right" => {
+                    self.cursor = if stroke.key == "left" {
+                        word_before(&self.text, self.cursor)
+                    } else {
+                        word_after(&self.text, self.cursor)
+                    };
+                    if !modifiers.shift {
+                        self.anchor = self.cursor;
+                    }
+                    self.emit_canvas_selection(cx);
+                }
+                "backspace" => {
+                    let selection = self.selection();
+                    let range = if !selection.is_empty() {
+                        selection
+                    } else {
+                        word_before(&self.text, self.cursor)..self.cursor
+                    };
+                    if !range.is_empty() {
+                        self.replace(range, "");
+                        self.edited(cx);
+                    }
+                }
+                "delete" => {
+                    let selection = self.selection();
+                    let range = if !selection.is_empty() {
+                        selection
+                    } else {
+                        self.cursor..word_after(&self.text, self.cursor)
+                    };
+                    if !range.is_empty() {
+                        self.replace(range, "");
+                        self.edited(cx);
                     }
                 }
                 _ => return,
@@ -1089,10 +1212,25 @@ impl Render for TextInputView {
             self.commit(cx);
             self.emit_portable(TextEvent::Blurred, cx);
         }
+        #[cfg(target_os = "linux")]
+        if !self.editing && focused {
+            self.follow_caret.set(true);
+        }
         self.editing = focused;
         let tokens = &self.tokens;
         let multiline = self.kind.multiline();
-        let placeholder = self.text.is_empty() && !focused;
+        let composer = self.kind == TextInputKind::Composer;
+        let font_px = if composer {
+            tokens.typography.reading
+        } else {
+            tokens.typography.body
+        };
+        let line_mult = if composer {
+            tokens.typography.reading_leading
+        } else {
+            1.3
+        };
+        let placeholder = self.text.is_empty() && (!focused || composer);
         let masked;
         let content = if placeholder {
             &self.placeholder
@@ -1102,11 +1240,19 @@ impl Render for TextInputView {
         } else {
             &self.text
         };
+        let mut font = style.font();
+        if self.kind.number() || self.number.is_some() {
+            font.features = crate::kit::tabular();
+        }
         let run = TextRun {
             len: content.len(),
-            font: style.font(),
+            font,
             color: if placeholder {
-                rgb_to_hsla(rgb(tokens.colors.muted))
+                rgb_to_hsla(rgb(if composer {
+                    tokens.colors.faint
+                } else {
+                    tokens.colors.muted
+                }))
             } else {
                 style.color
             },
@@ -1118,7 +1264,7 @@ impl Render for TextInputView {
             .text_system()
             .shape_text(
                 content.to_owned(),
-                px(tokens.typography.body),
+                px(font_px),
                 &[run],
                 wrap_width,
                 (!multiline).then_some(1),
@@ -1129,7 +1275,9 @@ impl Render for TextInputView {
             self.wrapped_lines = visual_lines;
             cx.notify();
         }
-        let line_height = px(tokens.typography.body * 1.3);
+        let line_height = px(font_px * line_mult);
+        let center_single_line = self.center_single_line;
+        let line_count = self.line_count();
         let selected = self.selection();
         let cursor = self.cursor;
         let accent = tokens.colors.focus;
@@ -1137,6 +1285,12 @@ impl Render for TextInputView {
         let diagnostic = self.diagnostic_bytes();
         let layout = self.layout.clone();
         let measured_width = self.measured_width.clone();
+        #[cfg(target_os = "linux")]
+        let scroll_y = self.scroll_y.clone();
+        #[cfg(target_os = "linux")]
+        let max_scroll = self.max_scroll.clone();
+        #[cfg(target_os = "linux")]
+        let follow_caret = self.follow_caret.clone();
         let focus = self.focus.clone();
         let field = cx.entity();
         let width_field = field.clone();
@@ -1149,14 +1303,34 @@ impl Render for TextInputView {
             .aria_value(self.public_text())
             .aria_disabled(self.disabled)
             .w_full()
-            .when(!multiline, |e| e.h(px(tokens.metrics.field)))
+            .when(!multiline, |e| {
+                #[cfg(target_os = "linux")]
+                {
+                    e.h_full().min_h(if self.fill {
+                        px(tokens.metrics.field)
+                    } else {
+                        line_height
+                    })
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    e.h(px(tokens.metrics.field))
+                }
+            })
             .when(multiline, |e| {
                 let lines = self
                     .line_count()
                     .max(self.wrapped_lines)
                     .clamp(self.min_lines, self.max_lines) as f32;
-                e.h(px((lines * tokens.typography.body * 1.3
-                    + tokens.space.xs * 2.)
+                #[cfg(target_os = "linux")]
+                let extra = if lines > 1. { 0. } else { tokens.space.xs * 2. };
+                #[cfg(not(target_os = "linux"))]
+                let extra = if self.center_single_line && lines > 1. {
+                    0.
+                } else {
+                    tokens.space.xs * 2.
+                };
+                e.h(px((lines * font_px * line_mult + extra)
                     .max(tokens.metrics.field)))
             })
             .when(self.fill, |e| {
@@ -1164,6 +1338,31 @@ impl Render for TextInputView {
             })
             .relative()
             .overflow_hidden()
+            .when(multiline, |e| {
+                #[cfg(target_os = "linux")]
+                {
+                    e.on_scroll_wheel(cx.listener(
+                        move |field, event: &ScrollWheelEvent, _, cx| {
+                            let limit = field.max_scroll.get();
+                            if limit <= 0. {
+                                return;
+                            }
+                            let delta = f32::from(event.delta.pixel_delta(line_height).y);
+                            let next = (field.scroll_y.get() - delta).clamp(0., limit);
+                            if (next - field.scroll_y.get()).abs() > 0.5 {
+                                field.scroll_y.set(next);
+                                field.follow_caret.set(false);
+                                cx.notify();
+                            }
+                            cx.stop_propagation();
+                        },
+                    ))
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    e
+                }
+            })
             .when(!self.disabled, |e| {
                 e.when_else(
                     self.number.is_some() && !focused,
@@ -1202,6 +1401,8 @@ impl Render for TextInputView {
                                 field.anchor = field.cursor;
                             }
                         }
+                        #[cfg(target_os = "linux")]
+                        field.follow_caret.set(true);
                         field.emit_canvas_selection(cx);
                         cx.notify();
                         cx.stop_propagation();
@@ -1248,6 +1449,8 @@ impl Render for TextInputView {
                             );
                         }
                         let Some(text) = text else { return };
+                        #[cfg(target_os = "linux")]
+                        let clip_bounds = bounds;
                         let position =
                             |index| text.visual_position_for_byte_index(index, line_height);
                         let x = |index| position(index).map_or(px(0.), |p| p.x);
@@ -1257,72 +1460,131 @@ impl Render for TextInputView {
                             px(0.)
                         };
                         bounds.origin.x -= offset;
-                        if multiline {
+                        #[cfg(target_os = "linux")]
+                        {
+                            let content_height = px(visual_lines as f32 * f32::from(line_height));
+                            let limit =
+                                f32::from((content_height - clip_bounds.size.height).max(px(0.)));
+                            max_scroll.set(limit);
+                            if !multiline
+                                || (center_single_line && visual_lines <= 1 && line_count <= 1)
+                            {
+                                let y_pad = ((bounds.size.height - line_height) / 2.).max(px(0.));
+                                bounds.origin.y += y_pad;
+                                scroll_y.set(0.);
+                            } else {
+                                let mut y_scroll = scroll_y.get().clamp(0., limit);
+                                if focused
+                                    && follow_caret.replace(false)
+                                    && let Some(p) = position(cursor)
+                                {
+                                    let top = f32::from(p.y);
+                                    let bottom = f32::from(p.y + line_height);
+                                    let view_h = f32::from(clip_bounds.size.height);
+                                    if bottom > y_scroll + view_h {
+                                        y_scroll = (bottom - view_h).clamp(0., limit);
+                                    } else if top < y_scroll {
+                                        y_scroll = top.clamp(0., limit);
+                                    }
+                                }
+                                scroll_y.set(y_scroll);
+                                bounds.origin.y -= px(y_scroll);
+                            }
+                        }
+                        #[cfg(not(target_os = "linux"))]
+                        if !multiline
+                            || (center_single_line && visual_lines <= 1 && line_count <= 1)
+                        {
+                            let y_pad = ((bounds.size.height - line_height) / 2.).max(px(0.));
+                            bounds.origin.y += y_pad;
+                        } else {
                             let caret_bottom = position(cursor)
                                 .map_or(px(0.), |p| p.y + line_height - bounds.size.height);
                             bounds.origin.y -= caret_bottom.max(px(0.));
                         }
-                        if focused {
-                            if selected.is_empty() {
-                                if let Some(caret) = position(cursor) {
-                                    let shade = Bounds::new(
-                                        bounds.origin + point(caret.x, caret.y + px(2.)),
-                                        size(px(1.), (line_height - px(4.)).max(px(1.))),
-                                    );
-                                    window
-                                        .paint_quad(PaintQuad::new(shade).background(rgb(accent)));
-                                }
-                            } else {
-                                for line in text.visual_lines() {
-                                    let start = selected.start.max(line.text_range.start);
-                                    let end = selected.end.min(line.text_range.end);
-                                    if start >= end {
-                                        continue;
-                                    }
-                                    let Some(a) = position(start) else { continue };
-                                    let b = position(end);
-                                    let right = if let Some(b) = b
-                                        && b.y <= a.y
-                                    {
-                                        b.x
+                        let paint_text = |window: &mut Window| {
+                                if focused {
+                                    if placeholder {
+                                        let shade = Bounds::new(
+                                            bounds.origin + point(px(0.), px(2.)),
+                                            size(px(1.), (line_height - px(4.)).max(px(1.))),
+                                        );
+                                        window.paint_quad(
+                                            PaintQuad::new(shade).background(rgb(accent)),
+                                        );
+                                    } else if selected.is_empty() {
+                                        if let Some(caret) = position(cursor) {
+                                            let shade = Bounds::new(
+                                                bounds.origin + point(caret.x, caret.y + px(2.)),
+                                                size(px(1.), (line_height - px(4.)).max(px(1.))),
+                                            );
+                                            window.paint_quad(
+                                                PaintQuad::new(shade).background(rgb(accent)),
+                                            );
+                                        }
                                     } else {
-                                        line.offset + line.advance_width
-                                    };
-                                    let shade = Bounds::new(
-                                        bounds.origin + point(a.x.min(right), a.y + px(2.)),
-                                        size(
-                                            (a.x - right).abs().max(px(1.)),
-                                            (line_height - px(4.)).max(px(1.)),
-                                        ),
-                                    );
-                                    window.paint_quad(
-                                        PaintQuad::new(shade).background(rgb(selection)),
-                                    );
+                                        for line in text.visual_lines() {
+                                            let start = selected.start.max(line.text_range.start);
+                                            let end = selected.end.min(line.text_range.end);
+                                            if start >= end {
+                                                continue;
+                                            }
+                                            let Some(a) = position(start) else { continue };
+                                            let b = position(end);
+                                            let right = if let Some(b) = b
+                                                && b.y <= a.y
+                                            {
+                                                b.x
+                                            } else {
+                                                line.offset + line.advance_width
+                                            };
+                                            let shade = Bounds::new(
+                                                bounds.origin
+                                                    + point(a.x.min(right), a.y + px(2.)),
+                                                size(
+                                                    (a.x - right).abs().max(px(1.)),
+                                                    (line_height - px(4.)).max(px(1.)),
+                                                ),
+                                            );
+                                            window.paint_quad(
+                                                PaintQuad::new(shade).background(rgb(selection)),
+                                            );
+                                        }
+                                    }
                                 }
-                            }
-                        }
-                        if let Some((bytes, mark_rgb)) = diagnostic {
-                            if let Some(a) = position(bytes.start) {
-                                let right = position(bytes.end)
-                                    .filter(|b| b.y <= a.y + px(1.))
-                                    .map_or(a.x + px(4.), |b| b.x.max(a.x + px(3.)));
-                                let underline = Bounds::new(
-                                    bounds.origin + point(a.x, a.y + line_height - px(3.)),
-                                    size((right - a.x).max(px(3.)), px(2.)),
+                                if let Some((bytes, mark_rgb)) = diagnostic {
+                                    if let Some(a) = position(bytes.start) {
+                                        let right = position(bytes.end)
+                                            .filter(|b| b.y <= a.y + px(1.))
+                                            .map_or(a.x + px(4.), |b| b.x.max(a.x + px(3.)));
+                                        let underline = Bounds::new(
+                                            bounds.origin + point(a.x, a.y + line_height - px(3.)),
+                                            size((right - a.x).max(px(3.)), px(2.)),
+                                        );
+                                        window.paint_quad(
+                                            PaintQuad::new(underline).background(rgb(mark_rgb)),
+                                        );
+                                    }
+                                }
+                                let _ = text.paint(
+                                    bounds.origin,
+                                    line_height,
+                                    TextAlign::Left,
+                                    None,
+                                    window,
+                                    cx,
                                 );
-                                window.paint_quad(
-                                    PaintQuad::new(underline).background(rgb(mark_rgb)),
-                                );
-                            }
-                        }
-                        let _ = text.paint(
-                            bounds.origin,
-                            line_height,
-                            TextAlign::Left,
-                            None,
-                            window,
-                            cx,
+                        };
+                        #[cfg(target_os = "linux")]
+                        window.with_content_mask(
+                            Some(ContentMask {
+                                bounds: clip_bounds,
+                                ..Default::default()
+                            }),
+                            paint_text,
                         );
+                        #[cfg(not(target_os = "linux"))]
+                        paint_text(window);
                         layout.replace(Some((bounds, text)));
                     },
                 )
@@ -1797,6 +2059,42 @@ pub(crate) fn native_kind(kind: TextInputKind) -> Option<gpui_macos::native_text
         // echoing field would be a security regression.
         TextInputKind::Secure => return None,
     })
+}
+
+fn word_before(text: &str, cursor: usize) -> usize {
+    let mut chars = text[..cursor].char_indices().rev().peekable();
+    while chars.peek().is_some_and(|(_, ch)| ch.is_whitespace()) {
+        chars.next();
+    }
+    let Some((_, first)) = chars.peek().copied() else {
+        return 0;
+    };
+    let is_word = first.is_alphanumeric() || first == '_';
+    let mut start = cursor;
+    for (idx, ch) in chars {
+        if ch.is_whitespace() || (ch.is_alphanumeric() || ch == '_') != is_word {
+            break;
+        }
+        start = idx;
+    }
+    start
+}
+
+fn word_after(text: &str, cursor: usize) -> usize {
+    let mut chars = text[cursor..].char_indices().peekable();
+    while chars.peek().is_some_and(|(_, ch)| ch.is_whitespace()) {
+        chars.next();
+    }
+    let Some((_, first)) = chars.peek().copied() else {
+        return text.len();
+    };
+    let is_word = first.is_alphanumeric() || first == '_';
+    for (rel, ch) in chars {
+        if ch.is_whitespace() || (ch.is_alphanumeric() || ch == '_') != is_word {
+            return cursor + rel;
+        }
+    }
+    text.len()
 }
 
 /// The room between a value and its unit: a hairline (`34 px`), none for a
