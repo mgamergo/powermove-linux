@@ -3,8 +3,6 @@
 # which is what creates the tag. The macOS release is release-v2.yml.
 name: Release Linux
 on:
-  push: # TEMPORARY: proves the build on this branch
-    branches: [release/linux-v1.1.0]
   workflow_dispatch:
     inputs:
       version:
@@ -17,7 +15,7 @@ concurrency:
   group: release-linux
   cancel-in-progress: false
 env:
-  VERSION: ${{ inputs.version || '1.1.0' }}
+  VERSION: ${{ inputs.version }}
 jobs:
   package:
     name: package (${{ matrix.distro }})
@@ -194,7 +192,6 @@ jobs:
   draft:
     name: draft release
     needs: package
-    if: github.event_name == 'workflow_dispatch'
     runs-on: instabox-small
     timeout-minutes: 20
     permissions:
