@@ -1529,6 +1529,38 @@ fn compile(
             compiled.sheet.box_shadow = None;
         }
     }
+    #[cfg(target_os = "linux")]
+    {
+        let is_section_text_action = component == Some(Component::ToolbarItem)
+            && titled
+            && header_id.is_some_and(|id| id.starts_with("section-action:"));
+        if is_section_text_action {
+            let h = (t.metrics.field - t.space.xs).max(18.);
+            compiled.sheet = walled(
+                compiled
+                    .sheet
+                    .h(px(h))
+                    .min_h(px(h))
+                    .min_w(px(0.))
+                    .px(px(t.metrics.gap)),
+                t,
+            );
+        }
+        let holds_section_text_actions = !node.children.is_empty()
+            && node.children.iter().all(|child| {
+                surface.node(*child).is_some_and(|c| {
+                    Component::of(c) == Some(Component::ToolbarItem)
+                        && (!c.children.is_empty() || !c.text.is_empty())
+                        && c.props
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .is_some_and(|id| id.starts_with("section-action:"))
+                })
+            });
+        if holds_section_text_actions {
+            compiled.sheet = compiled.sheet.gap(px(t.space.xs));
+        }
+    }
     let symbol = node
         .props
         .get("metadata")
