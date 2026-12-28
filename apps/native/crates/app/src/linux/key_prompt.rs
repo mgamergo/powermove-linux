@@ -1,8 +1,8 @@
 //! Settings › Providers' secure API-key prompt on Linux.
 use gpui::{prelude::*, *};
 use pm_agents::account::Accounts;
-use pm_design::Text;
-use pm_shell::kit::{Button as KitButton, Kit, Recipes, editing_edge, well_edge};
+use pm_design::{Elevation, Scheme, Text};
+use pm_shell::kit::{Button as KitButton, Kit, Recipes, editing_edge};
 use pm_shell::motion::Motion;
 use pm_shell::text_input::{Edit, TextInputKind, TextInputView};
 use std::{
@@ -25,7 +25,8 @@ fn receive_openai_key_save(
 }
 
 pub(super) fn saving_openai_accounts(cx: &App) -> Vec<Arc<Accounts>> {
-    cx.windows()
+    let mut saving: Vec<Arc<Accounts>> = cx
+        .windows()
         .into_iter()
         .filter_map(|window| {
             let window = window.downcast::<KeyPrompt>()?;
@@ -36,7 +37,21 @@ pub(super) fn saving_openai_accounts(cx: &App) -> Vec<Arc<Accounts>> {
                 .ok()
                 .flatten()
         })
-        .collect()
+        .collect();
+    for controller in crate::entry::editors(cx) {
+        if let Some(prompt) = controller.read(cx).key_prompt.as_ref() {
+            let prompt = prompt.read(cx);
+            if prompt.kind == Kind::OpenAi
+                && prompt.saving
+                && !saving
+                    .iter()
+                    .any(|existing| Arc::ptr_eq(existing, &prompt.accounts))
+            {
+                saving.push(prompt.accounts.clone());
+            }
+        }
+    }
+    saving
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -57,7 +72,15 @@ impl Kind {
     }
 }
 
-pub(super) struct KeyPrompt {
+enum PromptHost {
+    Window(AnyWindowHandle),
+    Embedded {
+        controller: WeakEntity<crate::session::Controller>,
+        return_focus: Option<FocusHandle>,
+    },
+}
+
+pub(crate) struct KeyPrompt {
     kind: Kind,
     accounts: Arc<Accounts>,
     field: Entity<TextInputView>,
@@ -65,11 +88,12 @@ pub(super) struct KeyPrompt {
     save_focus: FocusHandle,
     error: Option<String>,
     saving: bool,
-    window: AnyWindowHandle,
+    host: PromptHost,
     tokens: pm_design::Tokens,
     motion: Motion<u64>,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn install_close_guard(window: &mut Window, cx: &App) {
     window.on_window_should_close(cx, |window, cx| {
         let prompt = window.root::<KeyPrompt>().and_then(|root| root);
@@ -86,6 +110,7 @@ fn install_close_guard(window: &mut Window, cx: &App) {
 }
 
 impl KeyPrompt {
+    #[cfg_attr(not(test), allow(dead_code))]
     fn new(
         kind: Kind,
         accounts: Arc<Accounts>,
@@ -94,9 +119,30 @@ impl KeyPrompt {
         tokens: pm_design::Tokens,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::build(
+            kind,
+            accounts,
+            field,
+            PromptHost::Window(window.window_handle()),
+            window,
+            tokens,
+            cx,
+        )
+    }
+
+    fn build(
+        kind: Kind,
+        accounts: Arc<Accounts>,
+        field: Entity<TextInputView>,
+        host: PromptHost,
+        window: &mut Window,
+        tokens: pm_design::Tokens,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        cx.observe(&field, |_, _, cx| cx.notify()).detach();
         cx.subscribe_in(&field, window, |prompt, _, event: &Edit, window, cx| {
             match event {
-                Edit::Enter if !prompt.saving => prompt.submit(window, cx),
+                Edit::Enter if !prompt.saving && !prompt.is_empty(cx) => prompt.submit(window, cx),
                 Edit::Cancel if !prompt.saving => prompt.dismiss(window, cx),
                 _ => {}
             }
@@ -110,9 +156,42 @@ impl KeyPrompt {
             save_focus: cx.focus_handle().tab_stop(true),
             error: None,
             saving: false,
-            window: window.window_handle(),
+            host,
             tokens,
             motion: Motion::default(),
+        }
+    }
+
+    fn is_empty(&self, cx: &App) -> bool {
+        self.field.read(cx).text.trim().is_empty()
+    }
+
+    pub(crate) fn handle_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match event.keystroke.key.as_str() {
+            "tab" => {
+                self.focus_tab(event.keystroke.modifiers.shift, window, cx);
+                true
+            }
+            "escape" => {
+                if !self.saving {
+                    self.dismiss(window, cx);
+                }
+                true
+            }
+            "enter" if !event.keystroke.modifiers.modified() => {
+                if !self.saving && !self.is_empty(cx) && !self.cancel_focus.is_focused(window) {
+                    self.submit(window, cx);
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
         }
     }
 
@@ -124,11 +203,13 @@ impl KeyPrompt {
         if self.saving {
             return;
         }
-        let order = [
+        let mut order = vec![
             self.field.read(cx).focus.clone(),
             self.cancel_focus.clone(),
-            self.save_focus.clone(),
         ];
+        if !self.is_empty(cx) {
+            order.push(self.save_focus.clone());
+        }
         let current = order
             .iter()
             .position(|focus| focus.contains_focused(window, cx));
@@ -159,9 +240,41 @@ impl KeyPrompt {
         self.field.update(cx, |field, _| field.wipe());
     }
 
+    fn close_host(&self, window: Option<&mut Window>, cx: &mut App) {
+        match &self.host {
+            PromptHost::Window(handle) => {
+                if let Some(window) = window {
+                    window.remove_window();
+                } else {
+                    let _ = cx.update_window(*handle, |_, window, _| window.remove_window());
+                }
+            }
+            PromptHost::Embedded {
+                controller,
+                return_focus,
+            } => {
+                if let Some(window) = window {
+                    if let Some(focus) = return_focus {
+                        window.focus(focus, cx);
+                    }
+                    window.refresh();
+                }
+                let controller = controller.clone();
+                cx.defer(move |cx| {
+                    let _ = controller.update(cx, |ctrl, cx| {
+                        ctrl.key_prompt = None;
+                        ctrl.compile_sheet_host.borrow().notify(cx);
+                        cx.notify();
+                    });
+                    cx.refresh_windows();
+                });
+            }
+        }
+    }
+
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.wipe_field(cx);
-        window.remove_window();
+        self.close_host(Some(window), cx);
     }
 
     fn finish_save(&mut self, result: Result<(), String>, cx: &mut Context<Self>) -> bool {
@@ -182,21 +295,19 @@ impl KeyPrompt {
         write: impl Future<Output = Result<(), String>> + Send + 'static,
         cx: &mut Context<Self>,
     ) {
-        let handle = self.window;
         cx.spawn(async move |this, cx| {
             let result = write.await;
-            let close = this
-                .update(cx, |prompt, cx| prompt.finish_save(result, cx))
-                .unwrap_or(false);
-            if close {
-                let _ = cx.update_window(handle, |_, window, _| window.remove_window());
-            }
+            let _ = this.update(cx, |prompt, cx| {
+                if prompt.finish_save(result, cx) {
+                    prompt.close_host(None, cx);
+                }
+            });
         })
         .detach();
     }
 
     fn submit(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.saving {
+        if self.saving || self.is_empty(cx) {
             return;
         }
         let key = self.field.read(cx).trimmed_zeroizing();
@@ -240,10 +351,10 @@ fn action_button(
     id: &'static str,
     label: &'static str,
     kind: KitButton,
+    enabled: bool,
     prompt: &KeyPrompt,
     cx: &mut Context<KeyPrompt>,
 ) -> Stateful<Div> {
-    let enabled = !prompt.saving;
     let primary = kind == KitButton::Primary;
     let focus = if primary {
         &prompt.save_focus
@@ -282,7 +393,6 @@ impl Render for KeyPrompt {
         self.motion.frame(window);
         let tokens = self.tokens.clone();
         let kit = Kit::new(&tokens, &self.motion, Self::motion, window, cx);
-        let client = matches!(window.window_decorations(), Decorations::Client { .. });
         let (title, line) = match self.kind {
             Kind::OpenAi => (
                 "Add OpenAI API Key",
@@ -298,6 +408,13 @@ impl Render for KeyPrompt {
             ),
         };
         let focused = self.field.read(cx).is_editing_in(window);
+        let can_save = !self.saving && !self.is_empty(cx);
+        let can_cancel = !self.saving;
+        let recessed_bg = if tokens.scheme == Scheme::Dark {
+            tokens.colors.window
+        } else {
+            tokens.colors.panel_secondary
+        };
         let click_field = self.field.clone();
         let field_well = div()
             .w_full()
@@ -305,13 +422,12 @@ impl Render for KeyPrompt {
             .px(px(tokens.space.md))
             .flex()
             .items_center()
-            .rounded(px(tokens.radius.sm))
-            .bg(rgb(tokens.colors.field))
-            .shadow(if focused {
-                editing_edge(&tokens)
-            } else {
-                well_edge(&tokens)
+            .rounded(px(tokens.metrics.inner_radius))
+            .bg(rgb(recessed_bg))
+            .when(!focused, |d| {
+                d.border_1().border_color(rgb(tokens.colors.separator))
             })
+            .when(focused, |d| d.shadow(editing_edge(&tokens)))
             .cursor_text()
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 click_field.update(cx, |f, cx| f.focus_input(window, cx));
@@ -324,147 +440,148 @@ impl Render for KeyPrompt {
                     .overflow_hidden()
                     .child(self.field.clone()),
             );
-        let mut root = div()
-            .size_full()
+        let card = div()
+            .id("linux-key-prompt")
+            .role(Role::Dialog)
+            .aria_label(title)
+            .w(px(420.))
+            .max_w(relative(0.9))
             .flex()
             .flex_col()
+            .gap(px(tokens.space.lg))
+            .p(px(tokens.metrics.sheet_inset))
+            .corner(&tokens, tokens.radius.xl)
             .bg(rgb(tokens.colors.floating))
             .text_color(rgb(tokens.colors.text))
             .text_role(&tokens, Text::Body)
             .font_family(pm_design::TEXT_FONT)
+            .elevated(&tokens, Elevation::Sheet)
+            .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
             .on_key_down(cx.listener(|prompt, event: &KeyDownEvent, window, cx| {
-                match event.keystroke.key.as_str() {
-                    "tab" => {
-                        cx.stop_propagation();
-                        prompt.focus_tab(event.keystroke.modifiers.shift, window, cx);
-                    }
-                    "escape" if !prompt.saving => {
-                        cx.stop_propagation();
-                        prompt.dismiss(window, cx);
-                    }
-                    _ => {}
+                if prompt.handle_key(event, window, cx) {
+                    cx.stop_propagation();
                 }
-            }));
-        if client {
-            root = root.child(
+            }))
+            .child(
                 div()
-                    .h(px(tokens.metrics.titlebar))
-                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(tokens.space.xs))
+                    .child(
+                        div()
+                            .text_role(&tokens, Text::Heading)
+                            .text_color(rgb(tokens.colors.text))
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .text_role(&tokens, Text::Reading)
+                            .text_color(rgb(tokens.colors.secondary))
+                            .child(line),
+                    ),
+            )
+            .child(field_well)
+            .when_some(self.error.clone(), |card, error| {
+                card.child(
+                    div()
+                        .text_role(&tokens, Text::Body)
+                        .text_color(rgb(tokens.colors.danger))
+                        .child(error),
+                )
+            })
+            .child(
+                div()
                     .flex()
                     .items_center()
-                    .px(px(tokens.metrics.sheet_inset))
-                    .text_role(&tokens, Text::Caption)
-                    .text_color(rgb(tokens.colors.muted))
-                    .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
-                    .child(title),
-            );
-        }
-        root.child(
-            div()
-                .flex_1()
+                    .justify_end()
+                    .gap(px(tokens.space.md))
+                    .child(action_button(
+                        &kit,
+                        "cancel",
+                        "Cancel",
+                        KitButton::Quiet,
+                        can_cancel,
+                        self,
+                        cx,
+                    ))
+                    .child(action_button(
+                        &kit,
+                        "save",
+                        if self.saving { "Saving…" } else { "Save" },
+                        KitButton::Primary,
+                        can_save,
+                        self,
+                        cx,
+                    )),
+            )
+            .child(kit.settle());
+
+        match &self.host {
+            PromptHost::Embedded { .. } => div()
+                .id("linux-key-prompt-layer")
+                .size_full()
+                .occlude()
+                .bg(hsla(0., 0., 0., 0.48))
                 .flex()
-                .flex_col()
+                .items_center()
                 .justify_center()
-                .gap(px(tokens.space.lg))
-                .p(px(tokens.metrics.sheet_inset))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(tokens.space.xs))
-                        .child(
-                            div()
-                                .text_role(&tokens, Text::Heading)
-                                .text_color(rgb(tokens.colors.text))
-                                .child(title),
-                        )
-                        .child(
-                            div()
-                                .text_role(&tokens, Text::Reading)
-                                .text_color(rgb(tokens.colors.secondary))
-                                .child(line),
-                        ),
-                )
-                .child(field_well)
-                .when_some(self.error.clone(), |root, error| {
-                    root.child(
-                        div()
-                            .text_role(&tokens, Text::Body)
-                            .text_color(rgb(tokens.colors.danger))
-                            .child(error),
-                    )
-                })
-                .child(
-                    div()
-                        .mt(px(tokens.space.xs))
-                        .flex()
-                        .items_center()
-                        .justify_end()
-                        .gap(px(tokens.space.md))
-                        .child(action_button(
-                            &kit,
-                            "cancel",
-                            "Cancel",
-                            KitButton::Neutral,
-                            self,
-                            cx,
-                        ))
-                        .child(action_button(
-                            &kit,
-                            "save",
-                            if self.saving { "Saving…" } else { "Save" },
-                            KitButton::Primary,
-                            self,
-                            cx,
-                        )),
-                ),
-        )
-        .child(kit.settle())
+                .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+                .child(card)
+                .into_any_element(),
+            PromptHost::Window(_) => div()
+                .size_full()
+                .bg(rgb(tokens.colors.floating))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(card)
+                .into_any_element(),
+        }
     }
 }
 
-/// Open the secure key sheet as a small dialog. The action names are the
-/// macOS ones (`providerKey.openai` / `providerKey.anthropic`); Settings does
-/// not know which platform fulfilled them.
-pub(super) fn open(kind: Kind, accounts: Arc<Accounts>, parent: &mut Window, cx: &mut App) {
+/// Open the secure key prompt centred inside the active window (over Settings
+/// when open). The action names are the macOS ones (`providerKey.openai` /
+/// `providerKey.anthropic` / `providerKey.elevenlabs`); Settings does not know
+/// which platform fulfilled them.
+pub(super) fn open_embedded(
+    kind: Kind,
+    accounts: Arc<Accounts>,
+    controller: WeakEntity<crate::session::Controller>,
+    return_focus: Option<FocusHandle>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<KeyPrompt> {
     let tokens = pm_shell::scale().clone();
-    let bounds = Bounds::centered(None, size(px(430.), px(260.)), cx);
-    let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(bounds)),
-        kind: WindowKind::Dialog,
-        parent: Some(parent.window_handle()),
-        window_decorations: Some(WindowDecorations::Client),
-        app_id: Some(pm_shell::linux::APP_ID.into()),
-        ..Default::default()
-    };
-    cx.defer(move |cx| {
-        if let Err(error) = cx.open_window(options, move |window, cx| {
-            window.set_window_title(match kind {
-                Kind::OpenAi => "Add OpenAI API Key",
-                Kind::Anthropic => "Add Anthropic API Key",
-                Kind::ElevenLabs => "Add ElevenLabs API Key",
-            });
-            cx.new(|cx| {
-                install_close_guard(window, cx);
-                let field = cx.new(|cx| {
-                    let mut field = TextInputView::with_kind(
-                        TextInputKind::Secure,
-                        "API key",
-                        String::new(),
-                        tokens.clone(),
-                        cx,
-                    );
-                    field.set_placeholder(placeholder(kind));
-                    field
-                });
-                let focus = field.read(cx).focus.clone();
-                window.focus(&focus, cx);
-                KeyPrompt::new(kind, accounts, field, window, tokens, cx)
-            })
-        }) {
-            eprintln!("Provider key prompt: {error}");
-        }
-    });
+    cx.new(|cx| {
+        let field = cx.new(|cx| {
+            let mut field = TextInputView::with_kind(
+                TextInputKind::Secure,
+                "API key",
+                String::new(),
+                tokens.clone(),
+                cx,
+            );
+            field.set_placeholder(placeholder(kind));
+            field
+        });
+        let focus = field.read(cx).focus.clone();
+        window.defer(cx, move |window, cx| {
+            window.focus(&focus, cx);
+        });
+        KeyPrompt::build(
+            kind,
+            accounts,
+            field,
+            PromptHost::Embedded {
+                controller,
+                return_focus,
+            },
+            window,
+            tokens,
+            cx,
+        )
+    })
 }
 
 pub(super) fn remove_cloud_key() {

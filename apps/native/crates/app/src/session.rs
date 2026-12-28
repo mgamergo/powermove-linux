@@ -281,6 +281,8 @@ pub struct Controller {
     pub(crate) speed_sheet: Option<crate::editing_sheets::SpeedSheet>,
     #[cfg(target_os = "linux")]
     pub(crate) expression_sheet: Option<crate::editing_sheets::ExpressionSheet>,
+    #[cfg(target_os = "linux")]
+    pub(crate) key_prompt: Option<Entity<crate::compile_key_prompt::KeyPrompt>>,
     pub(crate) interpret_opening: bool,
     /// Linux playback's process-wide audio mirror. The mixer uses it for
     /// meters and scoped monitor solo without reaching through engine internals.
@@ -1140,15 +1142,36 @@ impl pm_shell::integration::Integration for Bridge {
     fn modal(&self, _window: &mut Window, cx: &mut App) -> Option<AnyElement> {
         let controller = self.0.read(cx);
         let owner = crate::seams::window::WindowRef::new(self.0.entity_id().as_u64());
-        controller
+        let base = controller
             .compile_sheet_host
             .borrow()
-            .modal_element_for(&owner)
+            .modal_element_for(&owner);
+        let prompt = controller.key_prompt.clone();
+        match (base, prompt) {
+            (Some(base), Some(prompt)) => Some(
+                div()
+                    .id("linux-modal-stack")
+                    .absolute()
+                    .inset_0()
+                    .child(base)
+                    .child(div().absolute().inset_0().child(prompt))
+                    .into_any_element(),
+            ),
+            (None, Some(prompt)) => Some(
+                div()
+                    .id("linux-key-prompt-slot")
+                    .absolute()
+                    .inset_0()
+                    .child(prompt)
+                    .into_any_element(),
+            ),
+            (base, None) => base,
+        }
     }
     #[cfg(target_os = "linux")]
     fn modal_active(&self, cx: &App) -> bool {
         let controller = self.0.read(cx);
-        if controller.agent_menu_active() {
+        if controller.agent_menu_active() || controller.key_prompt.is_some() {
             return true;
         }
         let owner = crate::seams::window::WindowRef::new(self.0.entity_id().as_u64());
@@ -1159,6 +1182,9 @@ impl pm_shell::integration::Integration for Bridge {
     }
     #[cfg(target_os = "linux")]
     fn modal_key(&self, event: &KeyDownEvent, window: &mut Window, cx: &mut App) -> bool {
+        if let Some(prompt) = self.0.read(cx).key_prompt.clone() {
+            return prompt.update(cx, |p, cx| p.handle_key(event, window, cx));
+        }
         self.0.update(cx, |v, cx| {
             v.agent_menu_key(event, window, cx) || v.embedded_sheet_key(event, window, cx)
         })
@@ -2576,6 +2602,8 @@ impl Controller {
             speed_sheet: None,
             #[cfg(target_os = "linux")]
             expression_sheet: None,
+            #[cfg(target_os = "linux")]
+            key_prompt: None,
             interpret_opening: false,
             #[cfg(target_os = "linux")]
             linux_audio,
@@ -9225,7 +9253,19 @@ impl Controller {
             .or(self.builtins.application_runtime.as_ref())
             .and_then(|runtime| runtime.agent_accounts());
         if let Some(accounts) = accounts {
-            crate::compile_key_prompt::open(kind, accounts, window, cx);
+            let return_focus = self.builtins.settings_sheet_focus.clone();
+            let prompt = crate::compile_key_prompt::open_embedded(
+                kind,
+                accounts,
+                cx.weak_entity(),
+                return_focus,
+                window,
+                cx,
+            );
+            self.key_prompt = Some(prompt);
+            self.compile_sheet_host.borrow().notify(cx);
+            window.refresh();
+            cx.notify();
         } else {
             self.message = "Agent accounts are unavailable.".into();
             cx.notify();
