@@ -536,7 +536,7 @@ impl MenuBar {
                     .as_ref()
                     .is_some_and(|checked| checked(item, cx));
                 let key = linux_chord(&item.chord).map_or_else(String::new, shortcut_label);
-                let hint = if matches!(item.command.as_str(), "checkForUpdates" | "newExtension")
+                let hint = if item.command == "newExtension"
                     || (!enabled
                         && matches!(
                             item.command.as_str(),

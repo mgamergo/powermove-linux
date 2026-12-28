@@ -581,7 +581,15 @@ pub fn menus() -> Vec<(&'static str, Vec<Item>)> {
             app,
             [
                 Item::role(&format!("About {app}"), "orderFrontStandardAboutPanel:", ""),
-                Item::command("Check for Updates…", "checkForUpdates", ""),
+                Item::command(
+                    if cfg!(target_os = "linux") {
+                        "View Releases…"
+                    } else {
+                        "Check for Updates…"
+                    },
+                    "checkForUpdates",
+                    "",
+                ),
                 Item::command("What’s New…", "whatsNew", ""),
             ]
             .into_iter()
@@ -1242,7 +1250,6 @@ pub fn linux_shortcut(chord: &str) -> String {
 /// Linux menu bars, project menus, and the command palette omit these rows.
 pub const LINUX_UNHANDLED: &[&str] = &[
     "orderFrontStandardAboutPanel:",
-    "checkForUpdates",
     "whatsNew",
     "services",
     "hide:",

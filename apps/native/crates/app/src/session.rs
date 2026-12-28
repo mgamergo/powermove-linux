@@ -1615,7 +1615,15 @@ impl pm_shell::integration::Integration for Bridge {
         self.0.read(cx).session.as_ref().map(|s| s.project.clone())
     }
     fn status(&self, cx: &App) -> String {
-        self.0.read(cx).status_text()
+        let status = self.0.read(cx).status_text();
+        #[cfg(target_os = "linux")]
+        {
+            pm_shell::strings::linux_copy(&status).into_owned()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            status
+        }
     }
     #[cfg(target_os = "macos")]
     fn status_trailing(&self, cx: &App) -> String {
@@ -3329,12 +3337,16 @@ impl Controller {
         if render_changed {
             crate::raster_overrides::published(&self.engine, &p);
         }
-        let viewer_behind = self.viewer.as_ref().is_some_and(|viewer| {
-            viewer
-                .published_revision()
-                .is_none_or(|(doc, revision)| doc != p.snapshot.doc_id || revision < p.snapshot.revision)
-        });
-        if (render_changed || viewer_behind)
+        #[cfg(target_os = "linux")]
+        let publish_viewer = render_changed
+            || self.viewer.as_ref().is_some_and(|viewer| {
+                viewer.published_revision().is_none_or(|(doc, revision)| {
+                    doc != p.snapshot.doc_id || revision < p.snapshot.revision
+                })
+            });
+        #[cfg(not(target_os = "linux"))]
+        let publish_viewer = render_changed;
+        if publish_viewer
             && let Some(viewer) = &self.viewer
             // A drag's newer step may have reached it already (`feed_drag`).
             && viewer

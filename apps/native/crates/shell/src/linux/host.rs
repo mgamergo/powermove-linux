@@ -157,7 +157,7 @@ impl Host {
                         move |item, _| {
                             let state = state.borrow();
                             match item.command.as_str() {
-                                "checkForUpdates" | "newExtension" => false,
+                                "newExtension" => false,
                                 "contextUndo" if state.workspace_history[0] => true,
                                 "contextRedo" if state.workspace_history[1] => true,
                                 _ => !state.disabled.contains(&item.command),

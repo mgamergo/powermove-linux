@@ -43,12 +43,7 @@ fn checkmark_icon(size: f32, color: u32) -> Div {
 }
 
 fn linux_copy(text: &str) -> String {
-    let text = text
-        .replace("Show in Finder", "Show in Files")
-        .replace("in Finder", "in Files")
-        .replace("Finder", "Files")
-        .replace("on this Mac", "on this computer")
-        .replace("this Mac", "this computer");
+    let text = pm_shell::strings::linux_copy(text);
     pm_shell::strings::key_names(&text).into_owned()
 }
 

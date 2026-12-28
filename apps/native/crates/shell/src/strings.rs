@@ -101,19 +101,200 @@ pub fn key_names(text: &str) -> Cow<'_, str> {
     Cow::Borrowed(text)
 }
 
-/// Rewrites macOS-specific nouns ("Finder", "this Mac") to Linux wording.
+/// Rewrites complete app-authored macOS phrases ("Show in Finder", fixed
+/// "this Mac" copy) to Linux wording without altering user-authored text.
 #[cfg(target_os = "linux")]
 pub fn linux_copy(text: &str) -> Cow<'_, str> {
     if !text.contains("Finder") && !text.contains("this Mac") {
         return Cow::Borrowed(text);
     }
-    Cow::Owned(
-        text.replace("Show in Finder", "Show in Files")
-            .replace("in Finder", "in Files")
-            .replace("Finder", "Files")
-            .replace("on this Mac", "on this computer")
-            .replace("this Mac", "this computer"),
-    )
+    if let Some(name) = text
+        .strip_prefix("Show ")
+        .and_then(|s| s.strip_suffix(" in Finder"))
+        && !name.is_empty()
+    {
+        return Cow::Owned(format!("Show {name} in Files"));
+    }
+    match text {
+        "Edited on this Mac" => return Cow::Borrowed("Edited on this computer"),
+        "Saved on this Mac" => return Cow::Borrowed("Saved on this computer"),
+        _ => {}
+    }
+    const PHRASES: &[(&str, &str)] = &[
+        ("Show in Finder", "Show in Files"),
+        (
+            "Changes in Finder appear here.",
+            "Changes in Files appear here.",
+        ),
+        (
+            "Check its sharing and permissions in Finder.",
+            "Check its sharing and permissions in Files.",
+        ),
+        (
+            "in Finder, open the project’s folder and press Shift-Command-Period",
+            "in Files, open the project’s folder and press Ctrl+H",
+        ),
+        (
+            "Measured on this Mac for this scene and size.",
+            "Measured on this computer for this scene and size.",
+        ),
+        ("Measuring on this Mac…", "Measuring on this computer…"),
+        (
+            "Run a model on this Mac with Ollama",
+            "Run a model on this computer with Ollama",
+        ),
+        (
+            "export is unavailable on this Mac",
+            "export is unavailable on this computer",
+        ),
+        (
+            "No app on this Mac opens that file.",
+            "No app on this computer opens that file.",
+        ),
+        (
+            "It can run commands and edit files anywhere on this Mac without asking.",
+            "It can run commands and edit files anywhere on this computer without asking.",
+        ),
+        (
+            "Captions and transcripts, on this Mac.",
+            "Captions and transcripts, on this computer.",
+        ),
+        (
+            "free on this Mac, and there",
+            "free on this computer, and there",
+        ),
+        (
+            "There wasn’t enough free space on this Mac.",
+            "There wasn’t enough free space on this computer.",
+        ),
+        (
+            "Not available on this Mac.",
+            "Not available on this computer.",
+        ),
+        (
+            "can read your files and run programs on this Mac.",
+            "can read your files and run programs on this computer.",
+        ),
+        (
+            "That extension isn’t on this Mac.",
+            "That extension isn’t on this computer.",
+        ),
+        (
+            "Only extensions made on this Mac can be published.",
+            "Only extensions made on this computer can be published.",
+        ),
+        (
+            "An extension with that id is already on this Mac.",
+            "An extension with that id is already on this computer.",
+        ),
+        (
+            "you made on this Mac. Delete yours in Settings › Extensions first.",
+            "you made on this computer. Delete yours in Settings › Extensions first.",
+        ),
+        (
+            "There’s no original app on this Mac.",
+            "There’s no original app on this computer.",
+        ),
+        (
+            "There’s no original Powermove app profile on this Mac to copy sign-ins from.",
+            "There’s no original Powermove app profile on this computer to copy sign-ins from.",
+        ),
+        (
+            "The version you saved is kept on this Mac.",
+            "The version you saved is kept on this computer.",
+        ),
+        (
+            "is still being copied to this Mac.",
+            "is still being copied to this computer.",
+        ),
+        (
+            "Added in Codex on this Mac, and shared with it.",
+            "Added in Codex on this computer, and shared with it.",
+        ),
+        (
+            ", shared with Codex on this Mac.",
+            ", shared with Codex on this computer.",
+        ),
+        (
+            "Codex is signed in on this Mac.",
+            "Codex is signed in on this computer.",
+        ),
+        (
+            ", shared with Claude Code on this Mac",
+            ", shared with Claude Code on this computer",
+        ),
+        (
+            "Claude Code is signed in on this Mac.",
+            "Claude Code is signed in on this computer.",
+        ),
+        (
+            "Your Claude Code login on this Mac ended, so Powermove stopped using it.",
+            "Your Claude Code login on this computer ended, so Powermove stopped using it.",
+        ),
+        (
+            "Your Codex login on this Mac ended, so Powermove stopped using it.",
+            "Your Codex login on this computer ended, so Powermove stopped using it.",
+        ),
+        (
+            "Claude Code’s login wasn’t found on this Mac.",
+            "Claude Code’s login wasn’t found on this computer.",
+        ),
+        (
+            "Codex’s login wasn’t found on this Mac.",
+            "Codex’s login wasn’t found on this computer.",
+        ),
+        (
+            "Operating an application on this Mac…",
+            "Operating an application on this computer…",
+        ),
+        (
+            "Its files on this Mac couldn’t be changed, so it was left as it was. Try again.",
+            "Its files on this computer couldn’t be changed, so it was left as it was. Try again.",
+        ),
+        (
+            "The release couldn't be saved on this Mac, so it wasn't installed. Try again.",
+            "The release couldn't be saved on this computer, so it wasn't installed. Try again.",
+        ),
+        (
+            "Rendering stopped because the fonts on this Mac changed. Try again.",
+            "Rendering stopped because the fonts on this computer changed. Try again.",
+        ),
+        (
+            "This version has file names this Mac can't keep apart. Nothing was changed.",
+            "This version has file names this computer can't keep apart. Nothing was changed.",
+        ),
+        (
+            "to copy your library, and this Mac has ",
+            "to copy your library, and this computer has ",
+        ),
+        (
+            "This project file is still being copied to this Mac.",
+            "This project file is still being copied to this computer.",
+        ),
+        (
+            "another copy of Powermove on this Mac",
+            "another copy of Powermove on this computer",
+        ),
+        (
+            "Models on this Mac, in LM Studio’s chat.",
+            "Models on this computer, in LM Studio’s chat.",
+        ),
+        (
+            "No speech model that can transcribe speech is on this Mac yet.",
+            "No speech model that can transcribe speech is on this computer yet.",
+        ),
+    ];
+    let mut owned: Option<String> = None;
+    for &(from, to) in PHRASES {
+        let current = owned.as_deref().unwrap_or(text);
+        if current.contains(from) {
+            owned = Some(current.replace(from, to));
+        }
+    }
+    match owned {
+        Some(changed) => Cow::Owned(changed),
+        None => Cow::Borrowed(text),
+    }
 }
 #[cfg(not(target_os = "linux"))]
 pub fn linux_copy(text: &str) -> Cow<'_, str> {

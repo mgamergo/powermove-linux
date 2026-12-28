@@ -1271,11 +1271,18 @@ impl Render for TextInputView {
             .aria_disabled(self.disabled)
             .w_full()
             .when(!multiline, |e| {
-                e.h_full().min_h(if self.fill {
-                    px(tokens.metrics.field)
-                } else {
-                    line_height
-                })
+                #[cfg(target_os = "linux")]
+                {
+                    e.h_full().min_h(if self.fill {
+                        px(tokens.metrics.field)
+                    } else {
+                        line_height
+                    })
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    e.h(px(tokens.metrics.field))
+                }
             })
             .when(multiline, |e| {
                 let lines = self
