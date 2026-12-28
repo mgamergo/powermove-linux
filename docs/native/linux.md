@@ -323,11 +323,24 @@ to tell a dead writer from a reused process number.
 
 ## Linux packages
 
-The published tarball and AppImage are built on Ubuntu 26.04 and use the
-system's libraries. They need glibc 2.43 or newer, FFmpeg 8
-(`libavcodec.so.62`), OpenEXR 3.1 and a Vulkan driver. They do not start on a
-distribution with other FFmpeg or OpenEXR versions, such as Arch with FFmpeg 9.
-There, build the package from source with the command below.
+The packages use the system's libraries, so each release has two builds:
+
+- `powermove-linux-x86_64.tar.gz` and `Powermove-x86_64.AppImage` are built on
+  Ubuntu 26.04. They need glibc 2.43 or newer, FFmpeg 8 (`libavcodec.so.62`),
+  OpenEXR 3.1 and a Vulkan driver.
+- `powermove-linux-x86_64-arch.tar.gz` is built on Arch Linux for Arch and
+  Omarchy. It needs FFmpeg 9 (`libavcodec.so.63`), OpenEXR 3.5 and a Vulkan
+  driver.
+
+Neither starts on a distribution with other FFmpeg or OpenEXR versions. There,
+build the package from source with the command below.
+
+To publish a release, set the version in `apps/native/crates/app/Cargo.toml`
+and `Cargo.lock`, add it to `com.powermove.native.metainfo.xml`, and merge.
+Then run the **Release Linux** workflow with that version. It builds and checks
+both packages, collects the notices and the FFmpeg source, and leaves
+everything on a draft release. Check the draft's files, write its notes and
+publish it.
 
 `apps/native/packaging/linux/package.py` builds the release editor and shader
 compiler, then writes a tarball and, when appimagetool is available, an
