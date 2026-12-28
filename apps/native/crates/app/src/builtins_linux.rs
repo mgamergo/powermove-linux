@@ -1173,6 +1173,7 @@ impl Controller {
             "vectorEdit": editing_points.then_some(vector_edit),
             "vectorGhosts": vector_ghosts,
             "skimming": self.skimming.on,
+            "reduceInterfaceMotion": pm_shell::reduce_interface_motion(),
             "shortcuts": self.shortcuts_page,
             "interfaceMods": &self.builtins.interface_mods,
             "agentStarters": &self.builtins.interface_mods["agentStarters"],
@@ -1182,6 +1183,7 @@ impl Controller {
             "settingsVersion": crate::version::current_version(),
             "agentPopover": false,
             "agentClients": crate::compile_agent_clients::fact(cx),
+            "userMcp": crate::user_mcp::fact(cx),
             "cloud": crate::cloud::fact(cx),
         })
     }
@@ -2396,8 +2398,14 @@ impl Controller {
                 self.message = error;
                 cx.notify();
             } else {
+                if id.starts_with("media.background") {
+                    self.engine
+                        .render_cache()
+                        .set_background(self.pro_media.preferences().background());
+                }
                 crate::session::sync_render_storage(&self.pro_media, &self.engine);
                 self.update_builtins(cx);
+                self.update_application_builtins(cx);
             }
             return;
         }

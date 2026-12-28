@@ -114,6 +114,7 @@ impl Controller {
                 }
                 controller.sync_keymap();
                 controller.update_builtins(cx);
+                controller.update_application_builtins(cx);
                 cx.notify();
             });
         })

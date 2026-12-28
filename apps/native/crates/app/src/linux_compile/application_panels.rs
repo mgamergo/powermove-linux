@@ -159,6 +159,7 @@ impl Controller {
             "time": self.time(),
             "playing": false,
             "skimming": self.skimming.on,
+            "reduceInterfaceMotion": pm_shell::reduce_interface_motion(),
             "shortcuts": self.shortcuts_page,
             "mediaSettings": crate::pro_media::linux_settings_fact(&self.pro_media),
             "storageSettings": self.storage_settings_fact(),
@@ -166,6 +167,7 @@ impl Controller {
             "settingsVersion": crate::version::current_version(),
             "agentPopover": false,
             "agentClients": agent_clients,
+            "userMcp": crate::user_mcp::fact(cx),
             "cloud": crate::cloud::fact(cx),
         });
         cx.background_executor()

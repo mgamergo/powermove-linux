@@ -3,6 +3,30 @@
 //! Motion says. The composition and its playback are never touched.
 use gpui::App;
 
+#[cfg(target_os = "linux")]
+fn prefs_path(profile: &std::path::Path) -> std::path::PathBuf {
+    profile.join("Viewer").join("interface_motion.json")
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn load_linux(profile: &std::path::Path) -> Option<bool> {
+    let v: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(prefs_path(profile)).ok()?).ok()?;
+    v["reduceInterfaceMotion"].as_bool()
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn save_linux(profile: &std::path::Path, on: bool) {
+    let path = prefs_path(profile);
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(
+        path,
+        serde_json::json!({ "reduceInterfaceMotion": on }).to_string(),
+    );
+}
+
 /// Saves the choice and shows it in every open window.
 pub(crate) fn set(on: bool, cx: &mut App) {
     pm_shell::set_reduce_interface_motion(on);
@@ -18,7 +42,11 @@ pub(crate) fn set(on: bool, cx: &mut App) {
             }
         }
         for controller in crate::entry::editors(cx) {
-            controller.update(cx, |v, cx| v.update_builtins(cx));
+            controller.update(cx, |v, cx| {
+                v.update_builtins(cx);
+                #[cfg(target_os = "linux")]
+                v.update_application_builtins(cx);
+            });
         }
     });
 }

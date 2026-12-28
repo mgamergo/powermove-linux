@@ -2316,6 +2316,11 @@ impl Controller {
     ) -> Self {
         crate::diag::EDITORS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let initial_skimming = initial_skimming(&profile);
+        #[cfg(target_os = "linux")]
+        if let Some(on) = crate::interface_motion::load_linux(&profile) {
+            pm_shell::set_reduce_interface_motion(on);
+            crate::interface_motion::follow(cx);
+        }
         let pro_media = Arc::new(crate::pro_media::ProMedia::new(
             profile.clone(),
             crate::media::objects_dir(&profile),
@@ -9032,6 +9037,38 @@ impl Controller {
             }
             "toggleSkimming" => {
                 self.toggle_skimming(cx);
+                return true;
+            }
+            "skimmingOn" => {
+                self.set_skimming(true, cx);
+                return true;
+            }
+            "skimmingOff" => {
+                self.set_skimming(false, cx);
+                return true;
+            }
+            "reduceMotionOn" => {
+                crate::interface_motion::save_linux(&self.profile, true);
+                crate::interface_motion::set(true, cx);
+                return true;
+            }
+            "reduceMotionOff" => {
+                crate::interface_motion::save_linux(&self.profile, false);
+                crate::interface_motion::set(false, cx);
+                return true;
+            }
+            "agentClientsCopy" => {
+                self.compile_copy_agent_client_setup(cx);
+                return true;
+            }
+            name if name.strip_prefix("agentClientAdd.").is_some() => {
+                let id = name.strip_prefix("agentClientAdd.").unwrap_or_default().to_owned();
+                self.compile_agent_client_request(id, true, window, cx);
+                return true;
+            }
+            name if name.strip_prefix("agentClientRemove.").is_some() => {
+                let id = name.strip_prefix("agentClientRemove.").unwrap_or_default().to_owned();
+                self.compile_agent_client_request(id, false, window, cx);
                 return true;
             }
             "toggleAudioSkimming" => {

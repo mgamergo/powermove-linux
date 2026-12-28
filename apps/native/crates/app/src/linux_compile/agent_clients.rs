@@ -111,6 +111,7 @@ fn changed(cx: &mut App) {
     cx.defer(|cx| {
         for controller in crate::entry::editors(cx) {
             controller.update(cx, |controller, cx| {
+                controller.update_builtins(cx);
                 controller.update_application_builtins(cx);
             });
         }
