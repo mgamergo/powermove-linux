@@ -35,7 +35,9 @@ jobs:
     # The machine itself is Ubuntu 24.04, whose FFmpeg 6.1 is too old for
     # pm-media. Build and test on 26.04, the release docs/native/linux.md names.
     container:
-      image: public.ecr.aws/docker/library/ubuntu:26.04
+      # Google's mirror of the official image; Amazon's public registry refuses
+      # the parallel pulls.
+      image: mirror.gcr.io/library/ubuntu:26.04
       # The workspace is on the machine's 20 GB data disk, which the build
       # outgrows; its root disk has twice that free. The tests' temporary files
       # go there too, because the app treats the container's overlay file system
