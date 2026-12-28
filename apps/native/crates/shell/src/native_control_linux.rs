@@ -187,11 +187,13 @@ impl NativeControl {
     }
 
     pub fn display(&mut self, title: Option<&str>) {
-        self.display = title.map(str::to_owned);
+        self.display = title.map(compact_percent);
     }
 
     pub fn fill_rows(&mut self, source: Option<RowSource>) {
-        self.rows = source;
+        self.rows = source.map(|source| {
+            Rc::new(move || compact_option_percents(source())) as RowSource
+        });
     }
 
     pub fn is_popup(&self) -> bool {
@@ -222,7 +224,13 @@ impl NativeControl {
             .as_ref()
             .map(|source| source())
             .filter(|rows| !rows.is_empty())
-            .unwrap_or_else(|| options.to_vec());
+            .unwrap_or_else(|| {
+                if self.is_popup() {
+                    compact_option_percents(options.to_vec())
+                } else {
+                    options.to_vec()
+                }
+            });
         let host_override = self.pending_host_value.take();
         let update_value = if let Some(text) = host_override {
             let v = Value::String(text);
@@ -310,4 +318,37 @@ pub fn occlude_native_overlay(_bounds: Bounds<Pixels>, _window: &Window) {}
 
 pub fn native_occlusion_backdrop() -> AnyElement {
     div().into_any_element()
+}
+
+fn compact_percent(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    let mut prev_digit = false;
+    while let Some(ch) = chars.next() {
+        if ch == ' ' && prev_digit && chars.peek() == Some(&'%') {
+            prev_digit = false;
+            continue;
+        }
+        prev_digit = ch.is_ascii_digit();
+        out.push(ch);
+    }
+    out
+}
+
+fn compact_option_percents(mut rows: Vec<Value>) -> Vec<Value> {
+    for row in &mut rows {
+        if let Some(obj) = row.as_object_mut() {
+            if let Some(label) = obj.get("label").and_then(Value::as_str)
+                && label.contains(" %")
+            {
+                let compacted = compact_percent(label);
+                obj.insert("label".into(), Value::String(compacted));
+            }
+            if let Some(Value::Array(items)) = obj.get_mut("items") {
+                let taken = std::mem::take(items);
+                *items = compact_option_percents(taken);
+            }
+        }
+    }
+    rows
 }
