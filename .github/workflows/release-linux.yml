@@ -248,5 +248,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # With an existing tag, --target is ignored and the files would sit on other code.
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v$VERSION" > /dev/null 2>&1; then
+            echo "::error::tag v$VERSION already exists"
+            exit 1
+          fi
           gh release create "v$VERSION" out/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --draft --title "Powermove for Linux v$VERSION" --notes "Draft. Check the files before publishing."

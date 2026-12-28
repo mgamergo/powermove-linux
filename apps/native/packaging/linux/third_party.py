@@ -53,7 +53,10 @@ def linked_packages(workspace, root_name, feature):
 
 def license_texts(folder, deep=False):
     paths = folder.rglob("*") if deep else folder.iterdir()
-    return [p for p in sorted(paths) if p.is_file() and LICENSE_FILE.match(p.name)]
+    return [
+        p for p in sorted(paths)
+        if p.is_file() and LICENSE_FILE.match(p.name) and p.suffix not in (".cfg", ".py", ".sh") and p.name != "license-check"
+    ]
 
 
 def main():
@@ -79,7 +82,7 @@ def main():
                 continue
             expression = package["license"] or "see text"
             folder = Path(package["manifest_path"]).parent
-            files = license_texts(folder, deep=package["name"] == "v8")
+            files = license_texts(folder, deep=package["name"] == "v8" or package["name"].endswith("-sys"))
             if package["license_file"]:
                 named = (folder / package["license_file"]).resolve()
                 if named.is_file() and named not in files:
