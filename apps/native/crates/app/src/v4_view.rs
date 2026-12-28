@@ -781,6 +781,10 @@ pub struct SurfaceView {
     natural: Rc<Cell<f32>>,
     column_natural: Rc<Cell<f32>>,
     agent_composer_height: Rc<Cell<f32>>,
+    #[cfg(target_os = "linux")]
+    agent_connect_height: Rc<Cell<f32>>,
+    #[cfg(target_os = "linux")]
+    last_window_height: Cell<f32>,
     #[cfg(test)]
     pub renders: usize,
     #[cfg(test)]
@@ -1027,6 +1031,10 @@ impl SurfaceView {
             natural: Rc::new(Cell::new(0.)),
             column_natural: Rc::new(Cell::new(0.)),
             agent_composer_height: Rc::new(Cell::new(0.)),
+            #[cfg(target_os = "linux")]
+            agent_connect_height: Rc::new(Cell::new(0.)),
+            #[cfg(target_os = "linux")]
+            last_window_height: Cell::new(0.),
             #[cfg(test)]
             renders: 0,
             #[cfg(test)]
@@ -1683,6 +1691,8 @@ impl SurfaceView {
         self.scrolls.clear();
         self.follow.get_mut().clear();
         self.agent_composer_height.set(0.);
+        #[cfg(target_os = "linux")]
+        self.agent_connect_height.set(0.);
         self.leases.clear();
         self.option_sets.clear();
         self.focus.clear();
@@ -1946,12 +1956,16 @@ impl SurfaceView {
                     .entry(id)
                     .or_insert_with(|| cx.focus_handle().tab_stop(tab_stop));
             }
+            let mount_disabled_multiline = cfg!(target_os = "linux")
+                && view.disabled
+                && view.component == Some(Component::TextField)
+                && node.r#type == "textarea";
             if (!self.appkit && !cfg!(target_os = "linux"))
                 || !matches!(
                     view.component,
                     Some(Component::NumberField | Component::TextField)
                 )
-                || view.disabled
+                || (view.disabled && !mount_disabled_multiline)
             {
                 continue;
             }
@@ -2529,6 +2543,8 @@ impl SurfaceView {
             field.update(cx, |f, cx| {
                 f.set_tokens(tokens);
                 f.set_ink(ink);
+                #[cfg(target_os = "linux")]
+                f.set_disabled(view.disabled, cx);
                 // The field is reused after a retheme. Reset the bare
                 // flag too when the enclosing custom fill disappears.
                 f.set_bare(field_bare);
@@ -2604,6 +2620,8 @@ impl SurfaceView {
             field.set_bare(field_bare);
             #[cfg(target_os = "linux")]
             field.set_recessed(settings_recessed);
+            #[cfg(target_os = "linux")]
+            field.set_disabled(view.disabled, cx);
             field.set_segment(view.segment);
             #[cfg(target_os = "linux")]
             field.set_padding(field_padding(&view.style.padding));
@@ -5669,6 +5687,13 @@ impl SurfaceView {
         if node.hidden || self.hidden.contains(&id) {
             return Err(div().into_any_element());
         }
+        #[cfg(target_os = "linux")]
+        if self.prepared.panel.agent_surface
+            && node.semantic.as_deref() == Some("agent-welcome")
+            && self.prepared.semantics.contains_key("agent-connect")
+        {
+            return Err(div().into_any_element());
+        }
         if let Some(semantic) = node.semantic.as_deref()
             && self.prepared.semantics.get(semantic) == Some(&id)
             && let Some(mount) = self.chrome_mounts.get(semantic)
@@ -6246,15 +6271,39 @@ impl SurfaceView {
                     .parent
                     .and_then(|pid| self.prepared.node(pid))
                     .is_some_and(|p| !p.disabled);
+            let connect_with_composer = self.prepared.semantics.contains_key("agent-connect")
+                && self.prepared.semantics.contains_key("agent-composer");
             element = crate::compile_agent_view::decorate_agent_node(
                 element,
                 &self.table.tokens,
                 node.semantic.as_deref(),
                 parent_semantic,
                 node.symbol.as_deref(),
-                composer_focused,
-                send_ready,
+                crate::compile_agent_view::AgentNodeState {
+                    composer_focused,
+                    send_ready,
+                    connect_with_composer,
+                },
             );
+            if node.semantic.as_deref() == Some("agent-connect") {
+                let measured = self.agent_connect_height.clone();
+                element = element.child(
+                    canvas(
+                        move |bounds, window, cx| {
+                            let height = f32::from(bounds.size.height);
+                            if (measured.replace(height) - height).abs() > 0.5 {
+                                let window = window.window_handle();
+                                cx.defer(move |cx| {
+                                    let _ = cx.update_window(window, |_, window, _| window.refresh());
+                                });
+                            }
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0(),
+                );
+            }
         }
         if self.prepared.panel.agent_surface && node.semantic.as_deref() == Some("agent-composer") {
             let measured = self.agent_composer_height.clone();
@@ -8604,6 +8653,8 @@ impl Render for SurfaceView {
         self.motion.frame(window);
         self.plan_cull(window, cx);
         let viewport = window.viewport_size();
+        #[cfg(target_os = "linux")]
+        self.last_window_height.set(f32::from(viewport.height));
         let t = &self.table.tokens;
         let root = div().relative().w_full();
         let root = if self.grows {
@@ -9766,7 +9817,25 @@ impl SurfaceView {
         if self.prepared.semantics.contains_key("agent-composer") {
             // Docked, the thread's row stands under the dock's tab row.
             let row = if self.has_header() { 0. } else { tokens.metrics.control };
-            minimum.max(self.agent_composer_height.get() + tokens.metrics.header + row + tokens.metrics.text_padding)
+            let mut needed = self.agent_composer_height.get()
+                + tokens.metrics.header
+                + row
+                + tokens.metrics.text_padding;
+            #[cfg(target_os = "linux")]
+            if self.prepared.semantics.contains_key("agent-connect") {
+                let connect = self.agent_connect_height.get();
+                if connect > 0. {
+                    let full = connect + tokens.metrics.gap + tokens.metrics.inset + tokens.space.md;
+                    let win_h = self.last_window_height.get();
+                    let extra = if win_h > 0. {
+                        (win_h - 760.).clamp(56.0_f32.min(full), full)
+                    } else {
+                        full
+                    };
+                    needed += extra;
+                }
+            }
+            minimum.max(needed)
         } else {
             minimum
         }

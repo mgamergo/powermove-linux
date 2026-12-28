@@ -3074,6 +3074,10 @@ fn side_group_heights(
                     {
                         return None;
                     }
+                    #[cfg(target_os = "linux")]
+                    let floor = side_group_minimum(g, t, natural.get(g.active()).copied())
+                        .max(SIDE_COMPACT_FLOOR);
+                    #[cfg(not(target_os = "linux"))]
                     let floor = side_group_minimum(g, t, natural.get(g.active()).copied())
                         .max(SIDE_FLUID_FLOOR);
                     let slack = (h - floor).max(0.);

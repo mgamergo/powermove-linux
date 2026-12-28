@@ -100,6 +100,7 @@ pub struct TextField {
     pending_tokens: Option<pm_design::Tokens>,
     bare: bool,
     recessed: bool,
+    disabled: bool,
     segment: bool,
     inline_name: bool,
     filled: bool,
@@ -198,7 +199,7 @@ impl TextField {
             }
             cx.emit(outgoing);
         });
-        let multiline_observer = (kind == TextKind::Multiline)
+        let multiline_observer = matches!(kind, TextKind::Multiline | TextKind::Composer)
             .then(|| cx.observe(&inner, |_, _, cx| cx.notify()));
         Self {
             inner,
@@ -222,6 +223,7 @@ impl TextField {
             pending_tokens: None,
             bare: false,
             recessed: false,
+            disabled: false,
             segment: false,
             inline_name: false,
             filled: false,
@@ -259,6 +261,22 @@ impl TextField {
 
     pub fn set_recessed(&mut self, recessed: bool) {
         self.recessed = recessed;
+    }
+
+    pub fn set_disabled(&mut self, disabled: bool, cx: &mut Context<Self>) {
+        if self.disabled == disabled {
+            return;
+        }
+        self.disabled = disabled;
+        if disabled {
+            self.focus_pending = None;
+            self.focused = false;
+        }
+        self.inner.update(cx, |input, cx| {
+            input.disabled = disabled;
+            cx.notify();
+        });
+        cx.notify();
     }
 
     pub fn set_inline_name(&mut self, inline: bool) {
@@ -489,12 +507,16 @@ impl Render for TextField {
         }
         let (filters, alpha) = crate::native_control::reveal_paint(self.build);
         let tokens = self.inner.read(cx).tokens.clone();
-        let editing = self.inner.read(cx).is_editing_in(window);
+        let editing = !self.disabled && self.inner.read(cx).is_editing_in(window);
         self.focused = editing;
         let multiline = matches!(self.kind, TextKind::Multiline | TextKind::Composer);
         let has_prefix = self.prefix.is_some();
         let numeric = self.kind.number();
-        let ink = self.ink.unwrap_or(tokens.colors.text);
+        let ink = if self.disabled {
+            tokens.colors.muted
+        } else {
+            self.ink.unwrap_or(tokens.colors.text)
+        };
 
         if multiline {
             let center_well = self.kind == TextKind::Multiline

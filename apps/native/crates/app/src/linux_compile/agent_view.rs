@@ -11,6 +11,13 @@ use pm_shell::kit::{self, Recipes};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct AgentNodeState {
+    pub(crate) composer_focused: bool,
+    pub(crate) send_ready: bool,
+    pub(crate) connect_with_composer: bool,
+}
+
 /// Styles Agent panel surfaces on Linux (12px composer with neutral focus edge,
 /// round orange Send / round raised Stop buttons, and framed suggestion rows)
 /// without changing the shared TSX contract tested across platforms.
@@ -20,20 +27,23 @@ pub(crate) fn decorate_agent_node(
     semantic: Option<&str>,
     parent_semantic: Option<&str>,
     symbol: Option<&str>,
-    composer_focused: bool,
-    send_ready: bool,
+    state: AgentNodeState,
 ) -> Stateful<Div> {
     if semantic == Some("agent-composer") {
-        element = element.rounded(px(tokens.radius.lg));
-        if composer_focused {
+        element = element.rounded(px(tokens.radius.lg)).mt(px(tokens.space.md));
+        if state.composer_focused {
             element = element.border_color(rgb(tokens.colors.focus));
         }
+    } else if semantic == Some("agent-conversation-content") && state.connect_with_composer {
+        element = element
+            .pt(px(tokens.metrics.gap))
+            .pb(px(tokens.metrics.inset));
     } else if matches!(symbol, Some("composer.send" | "arrow.turn.down.right" | "text.append"))
         && parent_semantic == Some("agent-send")
     {
         element = element
             .rounded_full()
-            .bg(rgb(if send_ready {
+            .bg(rgb(if state.send_ready {
                 tokens.colors.accent
             } else {
                 tokens.colors.composer_send_idle
