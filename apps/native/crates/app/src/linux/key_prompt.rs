@@ -183,13 +183,14 @@ impl KeyPrompt {
                 }
                 true
             }
-            "enter" if !event.keystroke.modifiers.modified() => {
-                if !self.saving && !self.is_empty(cx) && !self.cancel_focus.is_focused(window) {
-                    self.submit(window, cx);
-                    true
-                } else {
-                    false
-                }
+            "enter"
+                if !event.keystroke.modifiers.modified()
+                    && !self.saving
+                    && !self.is_empty(cx)
+                    && !self.cancel_focus.is_focused(window) =>
+            {
+                self.submit(window, cx);
+                true
             }
             _ => false,
         }
