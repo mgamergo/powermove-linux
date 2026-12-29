@@ -28,7 +28,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: ${{ fromJSON('["app","kernel","engine","compositor","service","cache"]') }}
+        suite: ${{ fromJSON(github.event_name == 'push' && '["app","kernel","engine","compositor","service","cache"]' || '["app","kernel","engine","compositor","service"]') }}
     # A fresh instabox machine (8 vCPU, 16 GB), deleted when the job ends. The
     # 4 vCPU size has only 8 GB, half of what ubuntu-latest has.
     runs-on: instabox-large
