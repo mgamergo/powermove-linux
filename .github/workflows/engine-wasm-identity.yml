@@ -38,17 +38,18 @@ jobs:
       - name: Toolchain
         working-directory: engine
         run: rustup toolchain install
-      - name: pm-wasm tests
-        working-directory: engine
-        run: cargo test --release -p pm-wasm
-      - name: pm-eval native and wasm32 digests
-        run: bun engine/crates/pm-eval/examples/support/check-wasm-identity.ts
       # pm-expr imports Math.pow from the host. Match the editor's V8
       # platform pow so the bitwise check is independent of the runner image.
       - uses: actions/setup-node@v4
         with:
           node-version: '26.13.0'
-      - name: pm-wasm native and wasm32 replies
-        run: |
-          node engine/crates/pm-wasm/scripts/build.mjs
-          node engine/crates/pm-wasm/scripts/identity.mjs --seeds 20 --layers 60
+      - parallel:
+          - name: pm-wasm tests
+            working-directory: engine
+            run: cargo test --release -p pm-wasm
+          - name: pm-eval native and wasm32 digests
+            run: bun engine/crates/pm-eval/examples/support/check-wasm-identity.ts
+          - name: pm-wasm native and wasm32 replies
+            run: |
+              node engine/crates/pm-wasm/scripts/build.mjs
+              node engine/crates/pm-wasm/scripts/identity.mjs --seeds 20 --layers 60

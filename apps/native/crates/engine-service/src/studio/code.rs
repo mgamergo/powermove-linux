@@ -552,27 +552,14 @@ mod tests {
     use super::*;
     use pm_studio3d_engine::{gpu::Renderer, scene::Camera};
 
-    /// What the renderer makes of a program must be what the language does.
-    #[test]
-    fn the_renderer_runs_a_sky_as_the_language_does() {
-        // Every operation, in terms that change slowly enough for the picture.
-        let words = [
-            "noise(d*3)*.5+.5",
-            "cell(d*3)*.6",
-            "(hash(floor(d.x*3+9),floor(d.y*3))+hash(floor(d.x*3),0))*.4",
-            "sin(d.x*4)*.3+cos(d.y*3)*.2+.5",
-            "tan(d.x*.6)*.3+atan2(d.y,d.z)*.1+.5",
-            "asin(d.x*.9)*.2+acos(d.y*.9)*.2+.2",
-            "exp(d.x)*.2+log(d.y+2)*.3",
-            "pow(d.y+1.1,1.7)*.2+sqrt(d.x+1)*.2",
-            "abs(d.x)*.5+max(min(d.y,.3),-.2)*.4+.2",
-            "mod(d.x*2+7,3)*.2+sign(d.y-.05)*.1+.2",
-            "(floor(d.x*3)+ceil(d.y*3)+round(d.z*3))*.06+.4+fract(d.y*.5+.5)*.2",
-            "smoothstep(-.4,.5,d.x)*.6+(d.y<=.2&&d.x!=.3?.1:.3)",
-        ];
+    fn assert_sky_words(words: &[&str]) {
         let mut r = Renderer::new(96, 96).expect("GPU");
-        for w in words {
-            let built = pm_scene3d::code::build(&format!("sky(d=>{{v={w};return [v,v*.5+.1,.3]}})"), Default::default()).unwrap_or_else(|e| panic!("{w}: {e}"));
+        for &w in words {
+            let built = pm_scene3d::code::build(
+                &format!("sky(d=>{{v={w};return [v,v*.5+.1,.3]}})"),
+                Default::default(),
+            )
+            .unwrap_or_else(|e| panic!("{w}: {e}"));
             let sky = built.sky.as_ref().unwrap();
             let mut scene = Scene {
                 meters_per_unit: 1.,
@@ -597,8 +584,12 @@ mod tests {
                 map.rotation = 40.;
                 scene.world = Default::default();
                 if exact {
-                    let flat = sky.exact.as_ref().unwrap_or_else(|| panic!("{w} has no program"));
-                    map.program = Programs::default().add(program(flat, &[("color", 3)]), &mut scene.world);
+                    let flat = sky
+                        .exact
+                        .as_ref()
+                        .unwrap_or_else(|| panic!("{w} has no program"));
+                    map.program = Programs::default()
+                        .add(program(flat, &[("color", 3)]), &mut scene.world);
                 }
                 scene.world.hdri = Some(map);
                 r.set_scene(&scene, &scene.prepare());
@@ -606,11 +597,46 @@ mod tests {
                 r.linear_beauty()
             };
             let (picture, exact) = (see(false), see(true));
-            let far = picture.iter().zip(&exact).filter(|(a, b)| (*a - *b).abs() > 0.02).count();
+            let far = picture
+                .iter()
+                .zip(&exact)
+                .filter(|(a, b)| (*a - *b).abs() > 0.02)
+                .count();
             // The picture is soft where a step is not.
-            assert!(far < picture.len() / 25, "{w}: {far} of {} differ", picture.len());
+            assert!(
+                far < picture.len() / 25,
+                "{w}: {far} of {} differ",
+                picture.len()
+            );
             assert!(picture.iter().any(|v| *v > 0.05));
         }
+    }
+
+    /// What the renderer makes of a program must be what the language does.
+    /// Split across two tests so libtest schedules them concurrently within its
+    /// thread budget without multiplying software-Vulkan renderer memory.
+    #[test]
+    fn the_renderer_runs_a_sky_as_the_language_does() {
+        assert_sky_words(&[
+            "noise(d*3)*.5+.5",
+            "cell(d*3)*.6",
+            "(hash(floor(d.x*3+9),floor(d.y*3))+hash(floor(d.x*3),0))*.4",
+            "sin(d.x*4)*.3+cos(d.y*3)*.2+.5",
+            "tan(d.x*.6)*.3+atan2(d.y,d.z)*.1+.5",
+            "asin(d.x*.9)*.2+acos(d.y*.9)*.2+.2",
+        ]);
+    }
+
+    #[test]
+    fn the_renderer_runs_a_sky_math_and_step_ops_as_the_language_does() {
+        assert_sky_words(&[
+            "exp(d.x)*.2+log(d.y+2)*.3",
+            "pow(d.y+1.1,1.7)*.2+sqrt(d.x+1)*.2",
+            "abs(d.x)*.5+max(min(d.y,.3),-.2)*.4+.2",
+            "mod(d.x*2+7,3)*.2+sign(d.y-.05)*.1+.2",
+            "(floor(d.x*3)+ceil(d.y*3)+round(d.z*3))*.06+.4+fract(d.y*.5+.5)*.2",
+            "smoothstep(-.4,.5,d.x)*.6+(d.y<=.2&&d.x!=.3?.1:.3)",
+        ]);
     }
 
     /// Copies that move are placed, not written out for every picture, unless

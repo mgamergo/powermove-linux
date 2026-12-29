@@ -102,37 +102,41 @@ jobs:
           test -n "$icd"
           echo "VK_ICD_FILENAMES=$icd" >> "$GITHUB_ENV"
           echo "VK_DRIVER_FILES=$icd" >> "$GITHUB_ENV"
-      # The shallow checkout lacks the original desktop readers. Load their
-      # exact revisions and verify the entry points by blob ID. The blob filter
-      # also lets Git retrieve the other pinned test sources on demand.
-      - name: Fetch audited desktop reader revisions
-        run: |
-          set -euo pipefail
-          v12=07ed5fa17ee640659cb075f9cad1af2095011d60
-          v13=3a4edb1f912eb2ab05af821406ac1181d35dee1e
-          git fetch --depth=1 --filter=blob:none origin "$v12" "$v13"
-          test "$(git rev-parse "$v12:apps/desktop/src/renderer/src/legacy/core/projects.ts")" \
-            = 210ab04352befb49bcc5e0d0831b3f00a3567cc4
-          test "$(git rev-parse "$v13:apps/desktop/src/main/storage-codec.ts")" \
-            = 0c097493ec2dce4ab88a937a78f5fa38975cfb1e
-      # Restore only: the repo cache limit is 10 GB, so only the `cache` suite on
-      # main saves a complete build.
-      - name: Cargo registry cache
-        id: registry-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: cargo-registry-ubuntu-26.04-${{ hashFiles('apps/native/Cargo.lock', 'engine/Cargo.lock') }}
-          restore-keys: cargo-registry-ubuntu-26.04-
-      - name: Cargo target cache
-        id: target-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ env.CARGO_TARGET_DIR }}
-          key: cargo-target-ubuntu-26.04-v2-${{ hashFiles('apps/native/Cargo.lock', 'engine/Cargo.lock') }}
-          restore-keys: cargo-target-ubuntu-26.04-v2-
+      # Run independent git fetch and cache restores concurrently.
+      - parallel:
+          # The shallow checkout lacks the original desktop readers. Load their
+          # exact revisions and verify the entry points by blob ID. The blob filter
+          # also lets Git retrieve the other pinned test sources on demand.
+          - name: Fetch audited desktop reader revisions
+            run: |
+              set -euo pipefail
+              v12=07ed5fa17ee640659cb075f9cad1af2095011d60
+              v13=3a4edb1f912eb2ab05af821406ac1181d35dee1e
+              git fetch --depth=1 --filter=blob:none origin "$v12" "$v13"
+              test "$(git rev-parse "$v12:apps/desktop/src/renderer/src/legacy/core/projects.ts")" \
+                = 210ab04352befb49bcc5e0d0831b3f00a3567cc4
+              test "$(git rev-parse "$v13:apps/desktop/src/main/storage-codec.ts")" \
+                = 0c097493ec2dce4ab88a937a78f5fa38975cfb1e
+          # Restore only: the repo cache limit is 10 GB, so only the `cache` suite on
+          # main saves a complete build.
+          - name: Cargo registry cache
+            id: registry-cache
+            uses: actions/cache/restore@v4
+            with:
+              path: |
+                ~/.cargo/registry
+                ~/.cargo/git
+              key: cargo-registry-ubuntu-26.04-${{ hashFiles('apps/native/Cargo.lock', 'engine/Cargo.lock') }}
+              restore-keys: cargo-registry-ubuntu-26.04-
+          - name: Cargo target cache
+            id: target-cache
+            uses: actions/cache/restore@v4
+            with:
+              path: ${{ env.CARGO_TARGET_DIR }}
+              key: cargo-target-ubuntu-26.04-v2-${{ hashFiles('apps/native/Cargo.lock', 'engine/Cargo.lock') }}
+              restore-keys: |
+                cargo-target-ubuntu-26.04-v2-
+                cargo-target-ubuntu-26.04-
       - name: Sync source mtimes for Cargo cache
         if: ${{ matrix.suite != 'cache' }}
         run: cargo-mtime-sync restore "$CARGO_TARGET_DIR/.ci-source-hashes.json"
@@ -158,285 +162,160 @@ jobs:
           set -euo pipefail
           # The builtins confined Store extension tests spawn $CARGO_TARGET_DIR/debug/pm-store-helper.
           cargo +1.96.1 build --locked --manifest-path apps/native/Cargo.toml -p pm-runtime-v8 --bin pm-store-helper
-      - name: GLSL compiler process tests
-        if: ${{ !cancelled() && matrix.suite == 'engine' }}
-        run: |
-          set -euo pipefail
-          # The guards around the worker process: its deadline, its memory budget
-          # and what happens when it crashes.
-          cargo +1.96.1 test --locked --manifest-path engine/Cargo.toml -p pm-glsl --test compiler_process
-      - name: Clippy warnings (engine)
-        if: ${{ !cancelled() && matrix.suite == 'engine' }}
-        run: |
-          set -euo pipefail
-          # C6 (docs/plan.md): no job ran clippy on the engine, so its warning
-          # debt was unknown. Measure it before gating anything: warnings are
-          # allowed here and counted per crate, because -D warnings over a
-          # workspace whose baseline nobody has measured is noise, not a
-          # standard. A warning is one source position (its primary span), so
-          # the same code linted through two targets (the lib and its test
-          # harness) counts once.
-          #
-          # What this measures, and what it does not: workspace-wide feature
-          # unification on x86_64 Linux, with dev-dependencies (--all-targets).
-          # `pm-geom3d`'s `import` is counted because `pm-wasm` turns it on and
-          # both are members; a feature no member enables (`pm-expr`'s `js-pow`)
-          # and code behind `cfg(target_arch = "wasm32")` are not. Gating a crate
-          # means "clean for the build this job runs", not for every build.
-          # --cap-lints warn keeps clippy's deny-by-default lints countable
-          # instead of failing the step; real compile errors still fail it.
-          # The log only sees JSON, so print the rendered errors on failure.
-          if ! cargo +1.96.1 clippy --locked --manifest-path engine/Cargo.toml \
-            --workspace --all-targets --message-format=json -- --cap-lints warn \
-            > "$RUNNER_TEMP/clippy.json"; then
-            jq -r 'select(.reason == "compiler-message" and .message.level == "error")
-              | .message.rendered' "$RUNNER_TEMP/clippy.json" >&2
-            exit 1
-          fi
-          jq -n -r '
-            inputs
-            | select(.reason == "compiler-message" and .message.level == "warning")
-            | (((.message.spans // []) | map(select(.is_primary)) | first)
-               // (.message.spans // [])[0]) as $span
-            | [(.package_id | split("#")[0] | split("/") | last),
-               ([($span.file_name // ""),
-                 (($span.line_start // 0) | tostring),
-                 (($span.column_start // 0) | tostring)] | join(":")),
-               (.message.code.code // "rustc"),
-               (.message.message | gsub("\\s+"; " "))] | @tsv' \
-            "$RUNNER_TEMP/clippy.json" | sort -u > "$RUNNER_TEMP/clippy-warnings.tsv"
-          # One line per warning — crate, position, lint and the lint's own
-          # sentence — so the debt is readable from this log, and a fix can name
-          # the item it changes without a local build.
-          awk -F'\t' '{printf "%-14s %-56s %-40s %s\n", $1, $2, $3, $4}' \
-            "$RUNNER_TEMP/clippy-warnings.tsv"
-          cut -f1 "$RUNNER_TEMP/clippy-warnings.tsv" | sort | uniq -c | sort -rn \
-            | awk '{printf "%s\t%s\n", $1, $2}' > "$RUNNER_TEMP/clippy-counts.tsv"
-          awk -F'\t' '{printf "%5d  %s\n", $1, $2}' "$RUNNER_TEMP/clippy-counts.tsv" \
-            | tee "$RUNNER_TEMP/clippy-counts.txt"
-          total=$(wc -l < "$RUNNER_TEMP/clippy-warnings.tsv")
-          echo "total: $total unique warnings"
-          {
-            echo '### Clippy warnings in the engine, per crate'
-            echo ''
-            echo '| warnings | crate |'
-            echo '| ---: | --- |'
-            awk -F'\t' '{printf "| %s | %s |\n", $1, $2}' "$RUNNER_TEMP/clippy-counts.tsv"
-            echo ''
-            echo "$total unique warnings in total."
-          } >> "$GITHUB_STEP_SUMMARY"
-      - name: Clippy gate (engine crates at zero warnings)
-        if: ${{ !cancelled() && matrix.suite == 'engine' }}
-        run: |
-          set -euo pipefail
-          # The engine crates whose count in the step above is zero. Each one is
-          # held at zero; a crate joins this list in the change that pays off its
-          # own warnings, so the gate never turns pre-existing debt into a red
-          # build. When the debt is gone this list is the whole workspace.
-          #
-          # The count is the gate, not a second `clippy -- -D warnings` run:
-          # trailing -D also denies warnings in the build scripts of other
-          # workspace crates that a dev-dependency pulls in, so pm-media's
-          # build.rs (collapsible_if) failed that run while every gated crate
-          # was clean. Counts come from the one clippy pass this job already
-          # made.
-          gated=(
-            pm-audio
-            pm-captions
-            pm-cli
-            pm-color
-            pm-edit
-            pm-eval
-            pm-export
-            pm-expr
-            pm-fx-defs
-            pm-geom3d
-            pm-glsl
-            pm-gpu
-            pm-hash
-            pm-import-fbx
-            pm-media
-            pm-memory
-            pm-model
-            pm-paths
-            pm-perf
-            pm-protocol
-            pm-proxy
-            pm-reference
-            pm-render
-            pm-render-test-support
-            pm-stretch
-            pm-studio
-            pm-text
-            pm-time
-            pm-vector
-            pm-wasm
-            pm-wasm-module
-          )
-          # A missing file means the step above never finished measuring; an
-          # empty one means it measured no warnings at all, which is every gated
-          # crate at zero.
-          if [ ! -f "$RUNNER_TEMP/clippy-counts.tsv" ]; then
-            echo "::error::no clippy counts from the step above; nothing was gated"
-            exit 1
-          fi
-          # A name that is not a package in this workspace is never measured, so
-          # no count would ever hold it to zero: a rename or a typo would pass
-          # silently. Ask cargo for the member list instead of assuming it.
-          if ! members=$(cargo +1.96.1 metadata --locked --no-deps --format-version 1 \
-            --manifest-path engine/Cargo.toml | jq -r '.packages[].name'); then
-            echo "::error::cargo metadata failed, so no gated crate could be checked"
-            exit 1
-          fi
-          status=0
-          for crate in "${gated[@]}"; do
-            if ! grep -qx "$crate" <<<"$members"; then
-              echo "::error::$crate is gated for clippy but is not a package in this workspace"
-              status=1
-              continue
-            fi
-            count=$(awk -F'\t' -v c="$crate" '$2 == c {print $1}' "$RUNNER_TEMP/clippy-counts.tsv")
-            if [ -n "$count" ]; then
-              echo "::error::$crate is gated at zero clippy warnings and has $count"
-              status=1
-            else
-              echo "ok: $crate clean"
-            fi
-          done
-          test "$status" -eq 0
-      - name: Linux editor end-to-end tests
-        if: ${{ !cancelled() && matrix.suite == 'app' }}
-        env:
-          RUST_TEST_THREADS: '1'
-          RUST_MIN_STACK: '33554432'
-        run: |
-          cargo +1.96.1 test --locked --manifest-path apps/native/Cargo.toml -p pm-native-app \
-            --test linux_cli --test linux_mcp_stdio -- --include-ignored
-      - name: pm-shell tests
-        if: ${{ !cancelled() && matrix.suite == 'app' }}
-        env:
-          # The debug GPUI chrome layout fixture exceeds libtest's default stack.
-          RUST_MIN_STACK: '33554432'
-        run: |
-          set -euo pipefail
-          cargo +1.96.1 test --locked --manifest-path apps/native/Cargo.toml -p pm-shell --lib --tests
-      - name: pm-capture tests
-        if: ${{ matrix.suite == 'app' }}
-        run: |
-          set -euo pipefail
-          # A runner has no Wayland session, no ScreenCast portal and no PipeWire
-          # session, so the portal and the stream in this crate are behind a
-          # backend trait and every path is checked against a fake one. The one
-          # test that needs a bus makes its own.
-          cargo +1.96.1 test --locked --manifest-path apps/native/Cargo.toml -p pm-capture --lib --tests
-      - name: pm-builtins tests
-        if: ${{ !cancelled() && matrix.suite == 'app' }}
-        run: |
-          set -euo pipefail
-          # Provider credentials use the desktop Secret Service with no
-          # plain-file fallback (docs/native/linux.md). The forty-seven tests
-          # that read their status from the store are opt-in behind
-          # PM_AGENT_LIVE and skip here; the three compatible tests need no
-          # store and run instead. The sign-in test still needs a real service,
-          # so this runs on a session bus with an unlocked login keyring, and
-          # proves the service answers before the suite relies on it.
-          dbus-run-session -- bash -euo pipefail -c '
-            export XDG_RUNTIME_DIR="${RUNNER_TEMP}/keyring-runtime"
-            mkdir -p -m 700 "$XDG_RUNTIME_DIR"
-            # A fresh runner has no login keyring, and one left behind by a dead job
-            # can be in a format the daemon refuses — which fails the store below
-            # before any test runs. Start from an empty directory every time.
-            rm -rf "$HOME/.local/share/keyrings"
-            mkdir -p -m 700 "$HOME/.local/share/keyrings"
-            printf "\n" | gnome-keyring-daemon --unlock --components=secrets --replace >/dev/null
-            printf "probe" | secret-tool store --label=ci-probe ci probe
-            test "$(secret-tool lookup ci probe)" = probe
-            cargo +1.96.1 test --locked --manifest-path apps/native/Cargo.toml -p pm-builtins --lib --tests
-          '
-      - name: pm-panel-timeline tests
-        if: ${{ !cancelled() && matrix.suite == 'compositor' }}
-        run: |
-          set -euo pipefail
-          cargo +1.96.1 test --locked --manifest-path apps/native/Cargo.toml -p pm-panel-timeline --lib --tests
-      - name: pm-panel-viewerchrome tests
-        if: ${{ !cancelled() && matrix.suite == 'compositor' }}
-        run: |
-          set -euo pipefail
-          cargo +1.96.1 test --locked --manifest-path apps/native/Cargo.toml -p pm-panel-viewerchrome --lib --tests
-      - name: pm-promedia disk tests
-        if: ${{ !cancelled() && matrix.suite == 'compositor' }}
-        run: |
-          set -euo pipefail
-          # Two honest Linux suites the thirty-nine targets missed (POLI-7's
-          # gates). Neither needs an environment the runner lacks: the disk
-          # tests work in tempdirs, and the compositor draws on the lavapipe
-          # ICD this job discovered above, so both run ungated — no reason to
-          # print and nothing opt-in.
-          cargo +1.96.1 test --locked --manifest-path apps/native/Cargo.toml -p pm-promedia --test disk
-      - name: pm-studio3d-engine compositor tests
-        if: ${{ !cancelled() && matrix.suite == 'compositor' }}
-        env:
-          # Avoid parallel software Vulkan (lavapipe) shader compiles exhausting runner RAM.
-          RUST_TEST_THREADS: '1'
-        run: |
-          set -euo pipefail
-          cargo +1.96.1 test --locked --manifest-path apps/native/Cargo.toml -p pm-studio3d-engine --test compositor
+      - parallel:
+          - name: GLSL compiler process tests
+            if: ${{ !cancelled() && matrix.suite == 'engine' }}
+            run: |
+              set -euo pipefail
+              cargo +1.96.1 test --locked --manifest-path engine/Cargo.toml -p pm-glsl --test compiler_process
+          - name: Clippy warnings and gate (engine)
+            if: ${{ !cancelled() && matrix.suite == 'engine' }}
+            run: |
+              set -euo pipefail
+              if ! cargo +1.96.1 clippy --locked --manifest-path engine/Cargo.toml \
+                --workspace --all-targets --message-format=json -- --cap-lints warn \
+                > "$RUNNER_TEMP/clippy.json"; then
+                jq -r 'select(.reason == "compiler-message" and .message.level == "error")
+                  | .message.rendered' "$RUNNER_TEMP/clippy.json" >&2
+                exit 1
+              fi
+              jq -n -r '
+                inputs
+                | select(.reason == "compiler-message" and .message.level == "warning")
+                | (((.message.spans // []) | map(select(.is_primary)) | first)
+                   // (.message.spans // [])[0]) as $span
+                | [(.package_id | split("#")[0] | split("/") | last),
+                   ([($span.file_name // ""),
+                     (($span.line_start // 0) | tostring),
+                     (($span.column_start // 0) | tostring)] | join(":")),
+                   (.message.code.code // "rustc"),
+                   (.message.message | gsub("\\s+"; " "))] | @tsv' \
+                "$RUNNER_TEMP/clippy.json" | sort -u > "$RUNNER_TEMP/clippy-warnings.tsv"
+              awk -F'\t' '{printf "%-14s %-56s %-40s %s\n", $1, $2, $3, $4}' \
+                "$RUNNER_TEMP/clippy-warnings.tsv"
+              cut -f1 "$RUNNER_TEMP/clippy-warnings.tsv" | sort | uniq -c | sort -rn \
+                | awk '{printf "%s\t%s\n", $1, $2}' > "$RUNNER_TEMP/clippy-counts.tsv"
+              awk -F'\t' '{printf "%5d  %s\n", $1, $2}' "$RUNNER_TEMP/clippy-counts.tsv" \
+                | tee "$RUNNER_TEMP/clippy-counts.txt"
+              total=$(wc -l < "$RUNNER_TEMP/clippy-warnings.tsv")
+              echo "total: $total unique warnings"
+              {
+                echo '### Clippy warnings in the engine, per crate'
+                echo ''
+                echo '| warnings | crate |'
+                echo '| ---: | --- |'
+                awk -F'\t' '{printf "| %s | %s |\n", $1, $2}' "$RUNNER_TEMP/clippy-counts.tsv"
+                echo ''
+                echo "$total unique warnings in total."
+              } >> "$GITHUB_STEP_SUMMARY"
+              gated=(
+                pm-audio pm-captions pm-cli pm-color pm-edit pm-eval pm-export
+                pm-expr pm-fx-defs pm-geom3d pm-glsl pm-gpu pm-hash pm-import-fbx
+                pm-media pm-memory pm-model pm-paths pm-perf pm-protocol pm-proxy
+                pm-reference pm-render pm-render-test-support pm-stretch pm-studio
+                pm-text pm-time pm-vector pm-wasm pm-wasm-module
+              )
+              if ! members=$(cargo +1.96.1 metadata --locked --no-deps --format-version 1 \
+                --manifest-path engine/Cargo.toml | jq -r '.packages[].name'); then
+                echo "::error::cargo metadata failed, so no gated crate could be checked"
+                exit 1
+              fi
+              status=0
+              for crate in "${gated[@]}"; do
+                if ! grep -qx "$crate" <<<"$members"; then
+                  echo "::error::$crate is gated for clippy but is not a package in this workspace"
+                  status=1
+                  continue
+                fi
+                count=$(awk -F'\t' -v c="$crate" '$2 == c {print $1}' "$RUNNER_TEMP/clippy-counts.tsv")
+                if [ -n "$count" ]; then
+                  echo "::error::$crate is gated at zero clippy warnings and has $count"
+                  status=1
+                else
+                  echo "ok: $crate clean"
+                fi
+              done
+              test "$status" -eq 0
+          - name: Renderer and reference library tests
+            if: ${{ !cancelled() && matrix.suite == 'engine' }}
+            env:
+              RUST_TEST_THREADS: '1'
+            run: |
+              set -euo pipefail
+              cargo +1.96.1 test --locked --manifest-path engine/Cargo.toml -p pm-render -p pm-render-test-support --lib
+          - name: pm-media tests
+            if: ${{ !cancelled() && matrix.suite == 'engine' }}
+            run: |
+              set -euo pipefail
+              cargo +1.96.1 test --locked --manifest-path engine/Cargo.toml -p pm-media --test probe --test prores_matroska
+          - name: pm-export lib tests
+            if: ${{ !cancelled() && matrix.suite == 'engine' }}
+            run: |
+              set -euo pipefail
+              cargo +1.96.1 test --locked --manifest-path engine/Cargo.toml -p pm-export --lib
+      - parallel:
+          - name: Linux editor end-to-end tests
+            if: ${{ !cancelled() && matrix.suite == 'app' }}
+            env:
+              RUST_TEST_THREADS: '1'
+              RUST_MIN_STACK: '33554432'
+            run: |
+              cargo +1.96.1 test --locked --manifest-path apps/native/Cargo.toml -p pm-native-app \
+                --test linux_cli --test linux_mcp_stdio -- --include-ignored
+          - name: pm-shell tests
+            if: ${{ !cancelled() && matrix.suite == 'app' }}
+            env:
+              RUST_MIN_STACK: '33554432'
+            run: |
+              set -euo pipefail
+              cargo +1.96.1 test --locked --manifest-path apps/native/Cargo.toml -p pm-shell --lib --tests
+          - name: pm-capture tests
+            if: ${{ !cancelled() && matrix.suite == 'app' }}
+            run: |
+              set -euo pipefail
+              cargo +1.96.1 test --locked --manifest-path apps/native/Cargo.toml -p pm-capture --lib --tests
+          - name: pm-builtins tests
+            if: ${{ !cancelled() && matrix.suite == 'app' }}
+            run: |
+              set -euo pipefail
+              dbus-run-session -- bash -euo pipefail -c '
+                export XDG_RUNTIME_DIR="${RUNNER_TEMP}/keyring-runtime"
+                mkdir -p -m 700 "$XDG_RUNTIME_DIR"
+                rm -rf "$HOME/.local/share/keyrings"
+                mkdir -p -m 700 "$HOME/.local/share/keyrings"
+                printf "\n" | gnome-keyring-daemon --unlock --components=secrets --replace >/dev/null
+                printf "probe" | secret-tool store --label=ci-probe ci probe
+                test "$(secret-tool lookup ci probe)" = probe
+                cargo +1.96.1 test --locked --manifest-path apps/native/Cargo.toml -p pm-builtins --lib --tests
+              '
+      - parallel:
+          - name: pm-panel-timeline tests
+            if: ${{ !cancelled() && matrix.suite == 'compositor' }}
+            run: |
+              set -euo pipefail
+              cargo +1.96.1 test --locked --manifest-path apps/native/Cargo.toml -p pm-panel-timeline --lib --tests
+          - name: pm-panel-viewerchrome tests
+            if: ${{ !cancelled() && matrix.suite == 'compositor' }}
+            run: |
+              set -euo pipefail
+              cargo +1.96.1 test --locked --manifest-path apps/native/Cargo.toml -p pm-panel-viewerchrome --lib --tests
+          - name: pm-promedia disk tests
+            if: ${{ !cancelled() && matrix.suite == 'compositor' }}
+            run: |
+              set -euo pipefail
+              cargo +1.96.1 test --locked --manifest-path apps/native/Cargo.toml -p pm-promedia --test disk
+          - name: pm-studio3d-engine compositor tests
+            if: ${{ !cancelled() && matrix.suite == 'compositor' }}
+            env:
+              RUST_TEST_THREADS: '1'
+            run: |
+              set -euo pipefail
+              cargo +1.96.1 test --locked --manifest-path apps/native/Cargo.toml -p pm-studio3d-engine --test compositor
       - name: pm-engine-service lib and av tests
         if: ${{ !cancelled() && matrix.suite == 'service' }}
         run: |
           set -euo pipefail
           cargo +1.96.1 test --locked --manifest-path apps/native/Cargo.toml -p pm-engine-service --lib --test av
-      - name: Renderer and reference library tests
-        if: ${{ !cancelled() && matrix.suite == 'engine' }}
-        env:
-          # Avoid competing with other software renders for the GLSL worker deadline.
-          RUST_TEST_THREADS: '1'
-        run: |
-          set -euo pipefail
-          # The renderer's own suite, and the fixture corpus proof in
-          # particular: src/fixture_failures_tests.rs opens every Aero-eval
-          # .pmv, asserts each layer carries its transform block, and plans
-          # each fixture inside every layer's interval, so a fixture that
-          # would fail the viewer is caught here. Planning is pure CPU and
-          # the fixture proof never touches a device; compositing and the
-          # effect and shader-layer tests drive wgpu passes on the lavapipe ICD
-          # this job selected in *Software Vulkan ICD* and spawn the
-          # pm-glsl-compiler that *GLSL compiler binary* built, so none of it
-          # wants a real GPU or a window.
-          cargo +1.96.1 test --locked --manifest-path engine/Cargo.toml -p pm-render -p pm-render-test-support --lib
-      - name: pm-media probe tests
-        if: ${{ !cancelled() && matrix.suite == 'engine' }}
-        run: |
-          set -euo pipefail
-          # Probe reads a container's streams, colour tags, field order,
-          # audio priming, cost class and content hash. It demuxes and reads
-          # headers instead of decoding into a surface, and it generates its
-          # own media with the distro FFmpeg that *System libraries and software
-          # Vulkan* installs, so it needs neither a GPU nor a desktop session.
-          cargo +1.96.1 test --locked --manifest-path engine/Cargo.toml -p pm-media --test probe
-      - name: pm-media ProRes in Matroska tests
-        if: ${{ !cancelled() && matrix.suite == 'engine' }}
-        run: |
-          set -euo pipefail
-          # The engine's only ProRes path on Linux is FFmpeg's software
-          # decoder: Matroska stores ProRes frames without the 8-byte `icpf`
-          # header a decoder needs, and the index reads the blocks itself, so
-          # the packet reader restores it. This test generates its own Matroska
-          # file with the distro FFmpeg installed above, asks for
-          # Backend::Ffmpeg by name, and needs no GPU and no corpus.
-          cargo +1.96.1 test --locked --manifest-path engine/Cargo.toml -p pm-media --test prores_matroska
-      - name: pm-export lib tests
-        if: ${{ !cancelled() && matrix.suite == 'engine' }}
-        run: |
-          set -euo pipefail
-          # The delivery encoders and their policies: PNG and MP4 boxes,
-          # colour and chroma policy, dithering, HDR, the parallel pipeline and
-          # the evidence a delivery writes. Frames and byte streams in
-          # tempdirs, media from the distro FFmpeg installed above, no session;
-          # the one test that reads back through a device
-          # (`readback::gpu_readback_matches_existing_decoder_…`) uses the
-          # lavapipe ICD this job selected before the suites.
-          cargo +1.96.1 test --locked --manifest-path engine/Cargo.toml -p pm-export --lib
       - name: pm-kernel tests
         if: ${{ !cancelled() && matrix.suite == 'kernel' }}
         run: |

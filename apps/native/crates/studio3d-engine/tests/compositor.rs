@@ -223,7 +223,12 @@ impl pm_studio3d_engine::compositor::Source for Blurred {
 }
 impl Blurred {
     /// Failures and Studio renders of one final frame at `ticks`.
+    /// Reuses a single headless Renderer across calls so lavapipe compiles
+    /// the raytracing shader pipelines once instead of once per test;
+    /// `set_studio_source` clears all scene/material/splat caches on each swap.
     fn frame(materials_change: bool, splat: bool, ticks: i64) -> (Vec<String>, u64) {
+        static SHARED_RENDERER: std::sync::OnceLock<std::sync::Mutex<Renderer>> =
+            std::sync::OnceLock::new();
         let meshes = Source(Arc::new(mesh::sphere(Vec3::ZERO, 0.7, 12, 24)), Arc::default());
         let source = Blurred { meshes, materials_change, splat };
         let blurred = |id| {
@@ -237,7 +242,11 @@ impl Blurred {
             blurred("right"),
         ];
         let document = load(&project(64, 64, 1., no_fill(), layers));
-        let mut renderer = Renderer::headless().unwrap();
+        let mut renderer = SHARED_RENDERER
+            .get_or_init(|| std::sync::Mutex::new(Renderer::headless().unwrap()))
+            .lock()
+            .unwrap();
+        let traces_before = renderer.studio_counters().traces;
         renderer.set_studio_source(
             Some(Arc::new(pm_studio3d_engine::compositor::Adapter(Arc::new(source)))),
             pm_render::scene3d::provider::Settings {
@@ -259,7 +268,7 @@ impl Blurred {
             )
             .unwrap();
         let failures = frame.failures.iter().map(|f| f.message.clone()).collect();
-        (failures, renderer.studio_counters().traces)
+        (failures, renderer.studio_counters().traces - traces_before)
     }
 }
 const HALF: i64 = pm_protocol::common::TICKS_PER_SECOND / 2;
