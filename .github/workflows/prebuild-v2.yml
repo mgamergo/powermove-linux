@@ -1,8 +1,8 @@
 name: Prebuild Powermove V2
-# Main pushes prepare unsigned binaries only. Release Powermove V2 is always manual.
+# Upstream macOS prebuild workflow (skipped on forks; manual dispatch only here
+# so pushes to main do not create skipped noise runs).
 on:
-  push:
-    branches: [main]
+  workflow_dispatch:
 permissions:
   contents: read
 concurrency:
