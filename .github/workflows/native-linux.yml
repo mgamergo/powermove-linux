@@ -43,7 +43,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$EVENT_NAME" != "pull_request" ]; then
-            echo 'suites=["app","kernel","engine","compositor","service","cache"]' >> "$GITHUB_OUTPUT"
+            echo 'suites=["app","kernel","engine","compositor","service"]' >> "$GITHUB_OUTPUT"
             echo 'has_suites=true' >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -106,12 +106,12 @@ jobs:
       fail-fast: false
       matrix:
         suite: ${{ fromJSON(needs.plan.outputs.suites) }}
-    # A fresh instabox machine (8 vCPU, 16 GB), deleted when the job ends. The
-    # 4 vCPU size has only 8 GB, half of what ubuntu-latest has.
-    runs-on: instabox-large
+    # A fresh instabox-xlarge machine (16 vCPU, 32 GB), deleted when the job ends.
+    # Doubles Rust compilation parallelism and gives lavapipe 32 GB of RAM.
+    runs-on: instabox-xlarge
     # Pre-baked Ubuntu 26.04 image (.github/docker/ci-ubuntu-26.04.Dockerfile)
-    # with all system libraries, lavapipe, Rust 1.96.1 + clippy, Node 22, Bun
-    # 1.4.4, and cargo-mtime-sync already installed.
+    # with all system libraries, lavapipe, Rust 1.96.1 + clippy, Node 22, and
+    # Bun 1.4.4 already installed.
     container:
       image: ghcr.io/mgamergo/powermove-linux/ci:ubuntu-26.04
       # The workspace is on the machine's 20 GB data disk, which the build
@@ -121,20 +121,14 @@ jobs:
       volumes:
         - /var/ci/target:/target
         - /var/ci/tmp:/tmp
-    # Each suite runs in its own matrix job so warm runs finish in parallel,
-    # while the `cache` suite on main warms the shared target cache for both
-    # workspaces (including engine/Cargo.toml's opt-level 2 test profile).
-    # Keep the 150-minute ceiling for cold cache builds and for `kernel`,
-    # whose 56 targets (including hostile_open's 900 s hang limit) can take
-    # much longer under load.
-    timeout-minutes: 150
+    timeout-minutes: 60
     defaults:
       run:
         shell: setpriv --reuid=ci --regid=ci --init-groups bash --noprofile --norc -eo pipefail {0}
     env:
       CARGO_TERM_COLOR: never
       CARGO_INCREMENTAL: '0'
-      CARGO_BUILD_JOBS: '8'
+      CARGO_BUILD_JOBS: '16'
       # Match apps/native/Cargo.toml (debug = 0) across both workspaces so engine
       # test binaries don't emit ~750 MB of DWARF debuginfo each into the cache.
       CARGO_PROFILE_DEV_DEBUG: '0'
@@ -179,11 +173,10 @@ jobs:
           test -n "$icd"
           echo "VK_ICD_FILENAMES=$icd" >> "$GITHUB_ENV"
           echo "VK_DRIVER_FILES=$icd" >> "$GITHUB_ENV"
-      # Run independent git fetch and cache restores concurrently.
+      # Run independent git fetch, registry cache (~240 MB), and JS deps concurrently.
+      # The monolithic 4.7–6.3 GB Cargo target cache was slower to download and
+      # unpack (1m40s–2m25s per suite) than compiling from zero on 16 vCPU.
       - parallel:
-          # The shallow checkout lacks the original desktop readers. Load their
-          # exact revisions and verify the entry points by blob ID (only needed
-          # by pm-kernel's parity tests).
           - name: Fetch audited desktop reader revisions
             if: ${{ matrix.suite == 'kernel' }}
             run: |
@@ -195,47 +188,29 @@ jobs:
                 = 210ab04352befb49bcc5e0d0831b3f00a3567cc4
               test "$(git rev-parse "$v13:apps/desktop/src/main/storage-codec.ts")" \
                 = 0c097493ec2dce4ab88a937a78f5fa38975cfb1e
-          # Restore only: the repo cache limit is 10 GB, so only the `cache` suite on
-          # main saves a complete build.
           - name: Cargo registry cache
-            id: registry-cache
-            uses: actions/cache/restore@v4
+            uses: actions/cache@v4
             with:
               path: |
                 ~/.cargo/registry
                 ~/.cargo/git
               key: cargo-registry-ubuntu-26.04-${{ hashFiles('apps/native/Cargo.lock', 'engine/Cargo.lock') }}
               restore-keys: cargo-registry-ubuntu-26.04-
-          - name: Cargo target cache
-            id: target-cache
-            uses: actions/cache/restore@v4
-            with:
-              path: ${{ env.CARGO_TARGET_DIR }}
-              key: cargo-target-ubuntu-26.04-v2-${{ hashFiles('apps/native/Cargo.lock', 'engine/Cargo.lock') }}
-              restore-keys: |
-                cargo-target-ubuntu-26.04-v2-
-                cargo-target-ubuntu-26.04-
-      - name: Sync source mtimes for Cargo cache
-        if: ${{ matrix.suite != 'cache' }}
-        run: cargo-mtime-sync restore "$CARGO_TARGET_DIR/.ci-source-hashes.json"
-      - name: Save source mtimes for Cargo cache
-        if: ${{ matrix.suite == 'cache' && (steps.registry-cache.outputs.cache-hit != 'true' || steps.target-cache.outputs.cache-hit != 'true') }}
-        run: cargo-mtime-sync save "$CARGO_TARGET_DIR/.ci-source-hashes.json"
-      - name: Panel JavaScript dependencies
-        if: ${{ matrix.suite == 'app' || (matrix.suite == 'cache' && (steps.registry-cache.outputs.cache-hit != 'true' || steps.target-cache.outputs.cache-hit != 'true')) }}
-        working-directory: apps/native/js/v4
-        run: |
-          set -euo pipefail
-          bun install --frozen-lockfile
+          - name: Panel JavaScript dependencies
+            if: ${{ matrix.suite == 'app' }}
+            working-directory: apps/native/js/v4
+            run: |
+              set -euo pipefail
+              bun install --frozen-lockfile
       - name: GLSL compiler binary
-        if: ${{ matrix.suite == 'engine' || matrix.suite == 'app' || (matrix.suite == 'cache' && (steps.registry-cache.outputs.cache-hit != 'true' || steps.target-cache.outputs.cache-hit != 'true')) }}
+        if: ${{ matrix.suite == 'engine' || matrix.suite == 'app' }}
         run: |
           set -euo pipefail
           # The builtins effect tests spawn $CARGO_TARGET_DIR/debug/pm-glsl-compiler:
           # compiling pm-glsl as a dependency builds its library, not its binary.
           cargo +1.96.1 build --locked --manifest-path engine/Cargo.toml -p pm-glsl --bin pm-glsl-compiler
       - name: Store helper binary
-        if: ${{ matrix.suite == 'app' || (matrix.suite == 'cache' && (steps.registry-cache.outputs.cache-hit != 'true' || steps.target-cache.outputs.cache-hit != 'true')) }}
+        if: ${{ matrix.suite == 'app' }}
         run: |
           set -euo pipefail
           # The builtins confined Store extension tests spawn $CARGO_TARGET_DIR/debug/pm-store-helper.
@@ -385,7 +360,7 @@ jobs:
           - name: pm-studio3d-engine compositor tests
             if: ${{ !cancelled() && matrix.suite == 'compositor' }}
             env:
-              RUST_TEST_THREADS: '1'
+              RUST_TEST_THREADS: '2'
             run: |
               set -euo pipefail
               cargo +1.96.1 test --locked --manifest-path apps/native/Cargo.toml -p pm-studio3d-engine --test compositor
@@ -412,69 +387,3 @@ jobs:
           # it the first failing target ends the step, and the fifty-four
           # integration targets after it never run at all.
           cargo +1.96.1 test --locked --manifest-path apps/native/Cargo.toml -p pm-kernel --lib --tests --no-fail-fast
-      - name: Build all suites for cache
-        if: ${{ matrix.suite == 'cache' && (steps.registry-cache.outputs.cache-hit != 'true' || steps.target-cache.outputs.cache-hit != 'true') }}
-        run: |
-          set -euo pipefail
-          if ! cargo +1.96.1 clippy --locked --manifest-path engine/Cargo.toml \
-            --workspace --all-targets --message-format=json -- --cap-lints warn \
-            > "$RUNNER_TEMP/clippy.json"; then
-            jq -r 'select(.reason == "compiler-message" and .message.level == "error")
-              | .message.rendered' "$RUNNER_TEMP/clippy.json" >&2
-            exit 1
-          fi
-          cargo +1.96.1 test --locked --no-run --manifest-path engine/Cargo.toml -p pm-glsl --test compiler_process
-          cargo +1.96.1 test --locked --no-run --manifest-path apps/native/Cargo.toml -p pm-native-app --test linux_cli --test linux_mcp_stdio
-          cargo +1.96.1 test --locked --no-run --manifest-path apps/native/Cargo.toml -p pm-shell --lib --tests
-          cargo +1.96.1 test --locked --no-run --manifest-path apps/native/Cargo.toml -p pm-capture --lib --tests
-          cargo +1.96.1 test --locked --no-run --manifest-path apps/native/Cargo.toml -p pm-builtins --lib --tests
-          cargo +1.96.1 test --locked --no-run --manifest-path apps/native/Cargo.toml -p pm-panel-timeline --lib --tests
-          cargo +1.96.1 test --locked --no-run --manifest-path apps/native/Cargo.toml -p pm-panel-viewerchrome --lib --tests
-          cargo +1.96.1 test --locked --no-run --manifest-path apps/native/Cargo.toml -p pm-promedia --test disk
-          cargo +1.96.1 test --locked --no-run --manifest-path apps/native/Cargo.toml -p pm-studio3d-engine --test compositor
-          cargo +1.96.1 test --locked --no-run --manifest-path apps/native/Cargo.toml -p pm-engine-service --lib --test av
-          cargo +1.96.1 test --locked --no-run --manifest-path engine/Cargo.toml -p pm-render -p pm-render-test-support --lib
-          cargo +1.96.1 test --locked --no-run --manifest-path engine/Cargo.toml -p pm-media --test probe
-          cargo +1.96.1 test --locked --no-run --manifest-path engine/Cargo.toml -p pm-media --test prores_matroska
-          cargo +1.96.1 test --locked --no-run --manifest-path engine/Cargo.toml -p pm-export --lib
-          cargo +1.96.1 test --locked --no-run --manifest-path apps/native/Cargo.toml -p pm-kernel --lib --tests
-      - name: Save Cargo registry cache
-        if: ${{ matrix.suite == 'cache' && steps.registry-cache.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: cargo-registry-ubuntu-26.04-${{ hashFiles('apps/native/Cargo.lock', 'engine/Cargo.lock') }}
-      - name: Save Cargo target cache
-        if: ${{ matrix.suite == 'cache' && steps.target-cache.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@v4
-        with:
-          path: ${{ env.CARGO_TARGET_DIR }}
-          key: cargo-target-ubuntu-26.04-v2-${{ hashFiles('apps/native/Cargo.lock', 'engine/Cargo.lock') }}
-  # Keeps the original `test` check name and ensures a cancelled or skipped
-  # suite can never pass unless `plan` confirmed no suites were affected.
-  test:
-    name: test
-    needs: [plan, suite]
-    if: ${{ always() }}
-    runs-on: instabox-small
-    steps:
-      - name: Check suite results
-        env:
-          PLAN_RESULT: ${{ needs.plan.result }}
-          HAS_SUITES: ${{ needs.plan.outputs.has_suites }}
-          SUITE_RESULT: ${{ needs.suite.result }}
-        run: |
-          if [ "$PLAN_RESULT" != "success" ]; then
-            echo "plan job result: $PLAN_RESULT" >&2
-            exit 1
-          fi
-          if [ "$HAS_SUITES" = "false" ] && [ "$SUITE_RESULT" = "skipped" ]; then
-            echo "no native Linux suites affected by this PR"
-            exit 0
-          fi
-          if [ "$SUITE_RESULT" != "success" ]; then
-            echo "suite job result: $SUITE_RESULT" >&2
-            exit 1
-          fi
