@@ -208,10 +208,9 @@ fn exercise(kernel: &KernelHandle, path: &Path, out_dir: &Path) -> Outcome {
     Outcome::Opened
 }
 
-fn good_project(dir: &Path) -> PathBuf {
+fn good_project(dir: &Path, bytes: &[u8]) -> PathBuf {
     let path = dir.join("good.pmv");
-    let seed = &hostile::seeds()[0].1;
-    std::fs::write(&path, serde_json::to_vec(seed).unwrap()).unwrap();
+    std::fs::write(&path, bytes).unwrap();
     path
 }
 
@@ -227,17 +226,70 @@ fn readable(message: &str) -> bool {
 /// ([`HANG`]) and the kernel still works afterwards.
 #[test]
 fn hostile_projects_open_or_refuse_without_crashing_or_hanging() {
-    hostile_projects(HANG);
+    hostile_projects(HANG, true);
 }
 
 /// The same cases with every kernel answer held to [`DEADLINE`].
 #[test]
 #[ignore = "deadline: run on an unloaded machine, by name"]
 fn hostile_projects_answer_within_the_deadline() {
-    hostile_projects(DEADLINE);
+    hostile_projects(DEADLINE, false);
 }
 
-fn hostile_projects(limit: Duration) {
+fn run_hostile_case(
+    case: &hostile::Case,
+    root: &Path,
+    good_bytes: &[u8],
+    limit: Duration,
+) -> (usize, usize, Option<String>, Vec<String>) {
+    LIMIT.set(limit);
+    let mut failures = vec![];
+    let (mut opened, mut refused) = (0, 0);
+    let mut refusal_msg = None;
+    let dir = root.join(&case.name);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = hostile::write(case, &dir);
+    let profile = dir.join("profile");
+    let actor = spawn(&profile);
+    let kernel = actor.handle();
+    let started = std::time::Instant::now();
+    let outcome = exercise(&kernel, &path, &dir);
+    if started.elapsed() > Duration::from_secs(2) {
+        eprintln!("slow: {} took {:?}", case.name, started.elapsed());
+    }
+    match &outcome {
+        Outcome::Opened => opened += 1,
+        Outcome::Refused(m) if readable(m) => {
+            refused += 1;
+            refusal_msg = Some(m.clone());
+        }
+        other => failures.push(format!("{}: {other:?}", case.name)),
+    }
+    // The same kernel still works afterwards.
+    if !matches!(outcome, Outcome::Died(_) | Outcome::Hung(_)) {
+        let good = good_project(&dir, good_bytes);
+        match answer(
+            kernel.shell(ShellCall::PrepareOpen {
+                id: "G".into(),
+                source: SessionSource::File(good),
+                electron_profile: None,
+            }),
+            "open after",
+        ) {
+            Ok(Ok(ShellReply::Opened { .. })) => {}
+            other => failures.push(format!("{}: kernel unusable after: {other:?}", case.name)),
+        }
+    }
+    if matches!(outcome, Outcome::Hung(_)) {
+        // A wedged kernel thread can't be joined; leave it behind.
+        std::mem::forget(actor);
+    } else {
+        drop(actor);
+    }
+    (opened, refused, refusal_msg, failures)
+}
+
+fn hostile_projects(limit: Duration, parallel: bool) {
     LIMIT.set(limit);
     // `PM_HOSTILE_ONLY=<substring>` runs the matching cases only.
     let only = std::env::var("PM_HOSTILE_ONLY").ok();
@@ -245,54 +297,47 @@ fn hostile_projects(limit: Duration) {
         .into_iter()
         .filter(|c| only.as_ref().is_none_or(|o| c.name.contains(o.as_str())))
         .collect();
+    let good_bytes = serde_json::to_vec(&hostile::seeds()[0].1).unwrap();
     let root = std::env::temp_dir().join(format!("pm-hostile-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
-    let mut failures = vec![];
-    let (mut opened, mut refused) = (0, 0);
-    let mut messages = std::collections::BTreeMap::new();
-    for case in &cases {
-        let dir = root.join(&case.name);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = hostile::write(case, &dir);
-        let profile = dir.join("profile");
-        let actor = spawn(&profile);
-        let kernel = actor.handle();
-        let started = std::time::Instant::now();
-        let outcome = exercise(&kernel, &path, &dir);
-        if started.elapsed() > Duration::from_secs(2) {
-            eprintln!("slow: {} took {:?}", case.name, started.elapsed());
+
+    let workers = if parallel {
+        std::thread::available_parallelism()
+            .map_or(4, |n| n.get())
+            .min(cases.len().max(1))
+    } else {
+        1
+    };
+
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let results = std::sync::Mutex::new((
+        0usize,
+        0usize,
+        std::collections::BTreeMap::<String, usize>::new(),
+        Vec::<String>::new(),
+    ));
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(case) = cases.get(idx) else {
+                    break;
+                };
+                let (o, r, msg, mut f) = run_hostile_case(case, &root, &good_bytes, limit);
+                let mut acc = results.lock().unwrap();
+                acc.0 += o;
+                acc.1 += r;
+                if let Some(m) = msg {
+                    *acc.2.entry(m).or_insert(0) += 1;
+                }
+                acc.3.append(&mut f);
+            });
         }
-        match &outcome {
-            Outcome::Opened => opened += 1,
-            Outcome::Refused(m) if readable(m) => {
-                refused += 1;
-                *messages.entry(m.clone()).or_insert(0usize) += 1;
-            }
-            other => failures.push(format!("{}: {other:?}", case.name)),
-        }
-        // The same kernel still works afterwards.
-        if !matches!(outcome, Outcome::Died(_) | Outcome::Hung(_)) {
-            let good = good_project(&dir);
-            match answer(
-                kernel.shell(ShellCall::PrepareOpen {
-                    id: "G".into(),
-                    source: SessionSource::File(good),
-                    electron_profile: None,
-                }),
-                "open after",
-            ) {
-                Ok(Ok(ShellReply::Opened { .. })) => {}
-                other => failures.push(format!("{}: kernel unusable after: {other:?}", case.name)),
-            }
-        }
-        if matches!(outcome, Outcome::Hung(_)) {
-            // A wedged kernel thread can't be joined; leave it behind.
-            std::mem::forget(actor);
-        } else {
-            drop(actor);
-        }
-    }
+    });
+
+    let (opened, refused, messages, failures) = results.into_inner().unwrap();
     let _ = std::fs::remove_dir_all(&root);
     eprintln!(
         "hostile cases: {} total, {opened} opened, {refused} refused readably, {} failed",
