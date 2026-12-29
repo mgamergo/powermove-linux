@@ -18,21 +18,25 @@ concurrency:
   cancel-in-progress: true
 jobs:
   build:
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: instabox-large
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Log in to GHCR
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: echo "$GH_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
-      - name: Build and push ubuntu-26.04 CI image
+      - name: Build ubuntu-26.04 CI image
         run: |
           set -euo pipefail
           repo=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
-          image="ghcr.io/$repo/ci:ubuntu-26.04"
-          docker build -f .github/docker/ci-ubuntu-26.04.Dockerfile -t "$image" .
-          docker push "$image"
+          docker build -f .github/docker/ci-ubuntu-26.04.Dockerfile -t "ghcr.io/$repo/ci:ubuntu-26.04" .
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$GH_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - name: Push ubuntu-26.04 CI image
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        run: |
+          set -euo pipefail
+          repo=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
+          docker push "ghcr.io/$repo/ci:ubuntu-26.04"
