@@ -2283,6 +2283,7 @@ fn parent_and_subagent_omit_legacy_project_notes() {
     let agent = panel.agent();
     let thread = thread_id(&agent);
     let run = live_run(&agent, &thread);
+    panel.wait(|state| state.runs.live(&run).is_some() && state.tasks.request_of(&run).is_some());
     let task = panel
         .panels
         .agent_orchestrate(
@@ -2348,6 +2349,7 @@ fn subagents_inherit_the_runs_attachments() {
     let thread = thread_id(&agent);
     panel.send("Look at these");
     let run = live_run(&agent, &thread);
+    panel.wait(|state| state.runs.live(&run).is_some() && state.tasks.request_of(&run).is_some());
     let task = panel
         .panels
         .agent_orchestrate(
@@ -3075,6 +3077,9 @@ fn child_composer_directions_and_attachments_route_to_the_task_owned_run() {
     let agent = panel.agent();
     let parent_thread = thread_id(&agent);
     let parent_run = live_run(&agent, &parent_thread);
+    panel.wait(|state| {
+        state.runs.live(&parent_run).is_some() && state.tasks.request_of(&parent_run).is_some()
+    });
     let task = panel
         .panels
         .agent_orchestrate(

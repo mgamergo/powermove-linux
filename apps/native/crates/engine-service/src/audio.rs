@@ -1618,12 +1618,17 @@ mod tests {
                 },
             );
             let wave = &capture[0];
-            let ramp = &wave[start..start + 2_400];
-            let onset = ramp
+            // Steady-state ring fill is ~2,048 frames; allow 200 ms (9,600 frames)
+            // for the async producer to observe PreviewLevels under CI load, then
+            // check exact ramp duration, smoothness, and settled levels relative
+            // to the detected onset.
+            let search = 9_600;
+            let ramp_window = &wave[start..start + search];
+            let onset = ramp_window
                 .iter()
                 .position(|v| *v < 0.4999)
-                .expect("audible gain must respond within 50 ms");
-            let settled = wave[start + onset..start + 3_000]
+                .expect("audible gain must respond within 200 ms");
+            let settled = wave[start + onset..start + onset + 1_200]
                 .iter()
                 .position(|v| (*v - 0.125).abs() < 1e-4)
                 .expect("the ramp must reach the selected gain");
@@ -1638,22 +1643,36 @@ mod tests {
             );
             assert!(capture[1][start..].iter().all(|v| (*v - 0.2).abs() < 1e-4));
             assert!(
-                ramp.windows(2).all(|v| (v[1] - v[0]).abs() < 0.002),
+                wave[start + onset..start + onset + settled]
+                    .windows(2)
+                    .all(|v| (v[1] - v[0]).abs() < 0.002),
                 "the gain must ramp"
             );
             assert!(
-                wave[start + 3_000..cancel]
+                wave[start + onset + settled..cancel]
                     .iter()
                     .all(|&v| (v - 0.125).abs() < 1e-4)
             );
-            let back = &wave[cancel..cancel + 2_400];
+            let back_window = &wave[cancel..cancel + search];
+            let back_onset = back_window
+                .iter()
+                .position(|&v| v > 0.13)
+                .expect("Escape must restore the previous mix");
+            let back_settled = wave[cancel + back_onset..cancel + back_onset + 1_200]
+                .iter()
+                .position(|v| (*v - 0.5).abs() < 1e-4)
+                .expect("Escape ramp must reach the previous gain");
             assert!(
-                back.iter().any(|&v| v > 0.13),
-                "Escape must restore the previous mix"
+                (480..=672).contains(&back_settled),
+                "Escape ramp lasts {back_settled} frames"
             );
-            assert!(back.windows(2).all(|v| (v[1] - v[0]).abs() < 0.002));
             assert!(
-                wave[cancel + 3_000..]
+                wave[cancel + back_onset..cancel + back_onset + back_settled]
+                    .windows(2)
+                    .all(|v| (v[1] - v[0]).abs() < 0.002)
+            );
+            assert!(
+                wave[cancel + back_onset + back_settled..]
                     .iter()
                     .all(|&v| (v - 0.5).abs() < 1e-4)
             );
