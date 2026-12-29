@@ -20,15 +20,92 @@ on:
       - '.github/workflows/native-linux.yml'
 permissions:
   contents: read
+  pull-requests: read
 concurrency:
   group: native-linux-${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  plan:
+    name: plan suites
+    runs-on: instabox-small
+    timeout-minutes: 5
+    outputs:
+      suites: ${{ steps.select.outputs.suites }}
+      has_suites: ${{ steps.select.outputs.has_suites }}
+    steps:
+      - name: Select affected test suites
+        id: select
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo 'suites=["app","kernel","engine","compositor","service","cache"]' >> "$GITHUB_OUTPUT"
+            echo 'has_suites=true' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          cat <<'PY' > "$RUNNER_TEMP/plan.py"
+          import json, sys
+
+          changed = [line.strip() for line in sys.stdin if line.strip()]
+          ALL = ["app", "kernel", "engine", "compositor", "service"]
+          suites = set()
+
+          # Exact crate dependency closures derived from `cargo metadata`:
+          KERNEL_CRATES = {"code3d", "kernel", "scene3d", "telemetry"}
+          SHARED_UI_3D = {"design", "promedia", "studio3d-engine", "surface"}
+          COMPOSITOR_ONLY = {"panel-timeline", "panel-viewerchrome"}
+          SERVICE_ONLY = {"engine-service", "panel-studio3d"}
+
+          for path in changed:
+              if (
+                  path.startswith(("engine/", ".github/docker/"))
+                  or path == ".github/workflows/native-linux.yml"
+                  or path.startswith("tools/extcheck/references.")
+                  or path in ("apps/native/Cargo.toml", "apps/native/Cargo.lock", "apps/native/rust-toolchain.toml")
+              ):
+                  suites.update(ALL)
+                  break
+              if not path.startswith("apps/native/"):
+                  continue
+              if path.startswith("apps/native/packaging/") or path.endswith(".md"):
+                  continue
+              if path.startswith("apps/native/crates/"):
+                  crate = path.split("/", 4)[3]
+                  suites.add("app")
+                  if crate in KERNEL_CRATES:
+                      suites.update(["kernel", "compositor", "service"])
+                  elif crate in SHARED_UI_3D:
+                      suites.update(["compositor", "service"])
+                  elif crate in COMPOSITOR_ONLY:
+                      suites.add("compositor")
+                  elif crate in SERVICE_ONLY:
+                      suites.add("service")
+              elif path.startswith(("apps/native/vendor/gpui-ce/", "apps/native/vendor/taffy/")):
+                  suites.update(["app", "compositor", "service"])
+              elif path.startswith(("apps/native/js/", "apps/native/vendor/")):
+                  suites.add("app")
+              else:
+                  suites.update(ALL)
+                  break
+
+          ordered = [s for s in ALL if s in suites]
+          print(f"suites={json.dumps(ordered)}")
+          print(f"has_suites={'true' if ordered else 'false'}")
+          sys.stderr.write(f"Changed files: {len(changed)} -> selected suites: {ordered}\n")
+          PY
+          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files" --jq '.[].filename' \
+            | python3 "$RUNNER_TEMP/plan.py" >> "$GITHUB_OUTPUT"
   suite:
+    needs: plan
+    if: needs.plan.outputs.has_suites == 'true'
     strategy:
       fail-fast: false
       matrix:
-        suite: ${{ fromJSON(github.event_name == 'push' && '["app","kernel","engine","compositor","service","cache"]' || '["app","kernel","engine","compositor","service"]') }}
+        suite: ${{ fromJSON(needs.plan.outputs.suites) }}
     # A fresh instabox machine (8 vCPU, 16 GB), deleted when the job ends. The
     # 4 vCPU size has only 8 GB, half of what ubuntu-latest has.
     runs-on: instabox-large
@@ -105,9 +182,10 @@ jobs:
       # Run independent git fetch and cache restores concurrently.
       - parallel:
           # The shallow checkout lacks the original desktop readers. Load their
-          # exact revisions and verify the entry points by blob ID. The blob filter
-          # also lets Git retrieve the other pinned test sources on demand.
+          # exact revisions and verify the entry points by blob ID (only needed
+          # by pm-kernel's parity tests).
           - name: Fetch audited desktop reader revisions
+            if: ${{ matrix.suite == 'kernel' }}
             run: |
               set -euo pipefail
               v12=07ed5fa17ee640659cb075f9cad1af2095011d60
@@ -150,7 +228,7 @@ jobs:
           set -euo pipefail
           bun install --frozen-lockfile
       - name: GLSL compiler binary
-        if: ${{ matrix.suite != 'cache' || steps.registry-cache.outputs.cache-hit != 'true' || steps.target-cache.outputs.cache-hit != 'true' }}
+        if: ${{ matrix.suite == 'engine' || matrix.suite == 'app' || (matrix.suite == 'cache' && (steps.registry-cache.outputs.cache-hit != 'true' || steps.target-cache.outputs.cache-hit != 'true')) }}
         run: |
           set -euo pipefail
           # The builtins effect tests spawn $CARGO_TARGET_DIR/debug/pm-glsl-compiler:
@@ -375,17 +453,27 @@ jobs:
           path: ${{ env.CARGO_TARGET_DIR }}
           key: cargo-target-ubuntu-26.04-v2-${{ hashFiles('apps/native/Cargo.lock', 'engine/Cargo.lock') }}
   # Keeps the original `test` check name and ensures a cancelled or skipped
-  # suite can never pass.
+  # suite can never pass unless `plan` confirmed no suites were affected.
   test:
     name: test
-    needs: suite
+    needs: [plan, suite]
     if: ${{ always() }}
     runs-on: instabox-small
     steps:
       - name: Check suite results
         env:
+          PLAN_RESULT: ${{ needs.plan.result }}
+          HAS_SUITES: ${{ needs.plan.outputs.has_suites }}
           SUITE_RESULT: ${{ needs.suite.result }}
         run: |
+          if [ "$PLAN_RESULT" != "success" ]; then
+            echo "plan job result: $PLAN_RESULT" >&2
+            exit 1
+          fi
+          if [ "$HAS_SUITES" = "false" ] && [ "$SUITE_RESULT" = "skipped" ]; then
+            echo "no native Linux suites affected by this PR"
+            exit 0
+          fi
           if [ "$SUITE_RESULT" != "success" ]; then
             echo "suite job result: $SUITE_RESULT" >&2
             exit 1
